@@ -1628,7 +1628,7 @@ class WarehouseHandler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Auth-Token")
         if token:
             return token.strip()
-        authorization = self.headers.get("Authorization") or ""
+        authorization = self.headers.get("authorization") or ""
         if authorization.lower().startswith("bearer "):
             return authorization[7:].strip()
         return None
