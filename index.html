@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f5f7fb">
+  <title>仓库同步 · Inventory</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><div class="brand-mark">W</div><div><strong>Warehouse</strong><span>同步控制台</span></div></div>
+      <nav class="nav"><a class="nav-item active" href="#overview"><span>⌂</span>库存总览</a><a class="nav-item" href="#parts"><span>▦</span>零部件</a><a class="nav-item" href="#activity"><span>↗</span>变更记录</a></nav>
+      <div class="sidebar-footer"><div class="sync-dot"></div><div><b>已连接</b><small id="connection-label">本地服务正常</small></div></div>
+    </aside>
+    <main class="main">
+      <header class="topbar"><div><p class="eyebrow">仓库运营 / 今日</p><h1>库存总览</h1></div><div class="top-actions"><span class="version-pill" id="version-label">v0</span><button class="button button-dark" id="refresh-button">↻ 刷新数据</button></div></header>
+      <section class="dashboard" id="overview">
+        <div class="stat-grid">
+          <article class="stat-card"><div class="stat-icon blue">▦</div><div><span>零部件种类</span><strong id="part-count">—</strong><small>已登记品类</small></div></article>
+          <article class="stat-card"><div class="stat-icon purple">#</div><div><span>当前库存</span><strong id="total-stock">—</strong><small>所有仓库合计</small></div></article>
+          <article class="stat-card"><div class="stat-icon orange">!</div><div><span>库存预警</span><strong id="low-count">—</strong><small>低于安全库存</small></div></article>
+          <article class="stat-card"><div class="stat-icon red">↘</div><div><span>累计损耗</span><strong id="total-loss">—</strong><small>登记损耗件数</small></div></article>
+        </div>
+        <div class="content-grid">
+          <article class="panel chart-panel"><div class="panel-heading"><div><h2>仓库库存分布</h2><p>按仓库查看当前库存量</p></div><span class="mini-label">实时</span></div><div id="warehouse-chart" class="bar-chart"></div></article>
+          <article class="panel"><div class="panel-heading"><div><h2>损耗原因</h2><p>累计损耗构成</p></div></div><div id="loss-list" class="loss-list"></div></article>
+        </div>
+      </section>
+      <section class="panel parts-panel" id="parts"><div class="panel-heading parts-heading"><div><h2>零部件库存</h2><p>支持手机与电脑同时访问，保存时进行版本校验</p></div><button class="button button-primary" id="add-button">＋ 新增零部件</button></div><div class="toolbar"><label class="search"><span>⌕</span><input id="search-input" type="search" placeholder="搜索编码、名称或规格"></label><select id="status-filter"><option value="">全部状态</option><option value="low">库存预警</option></select><select id="warehouse-filter"><option value="">全部仓库</option></select></div><div class="table-wrap"><table><thead><tr><th>零部件</th><th>仓库 / 批次</th><th>库存</th><th>安全库存</th><th>损耗</th><th>最近更新</th><th></th></tr></thead><tbody id="parts-body"></tbody></table><div id="empty-state" class="empty-state hidden">没有符合条件的零部件</div></div></section>
+      <section class="panel activity-panel" id="activity"><div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div><div id="activity-list" class="activity-list"></div></section>
+      <footer>Warehouse Sync · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+    </main>
+  </div>
+  <div class="modal hidden" id="part-modal"><div class="modal-card"><div class="modal-header"><div><p class="eyebrow">库存资料</p><h2 id="modal-title">新增零部件</h2></div><button class="icon-button" data-close-modal>×</button></div><form id="part-form"><input type="hidden" name="id"><input type="hidden" name="version"><div class="form-grid"><label>零部件编码<input name="code" required placeholder="例如 BRG-6204"></label><label>名称<input name="name" required placeholder="例如 深沟球轴承"></label><label>规格<input name="spec" placeholder="规格或型号"></label><label>仓库<input name="warehouse" value="主仓"></label><label>批次<input name="batch" placeholder="批次号"></label><label>安全库存<input name="safe_stock" type="number" min="0" value="0"></label><label class="wide">当前库存<input name="stock" type="number" min="0" value="0"></label></div><div class="form-error" id="form-error"></div><div class="modal-actions"><button type="button" class="button button-ghost" data-close-modal>取消</button><button class="button button-primary" type="submit">保存资料</button></div></form></div></div>
+  <div class="toast hidden" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
