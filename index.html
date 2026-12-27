@@ -20,6 +20,7 @@
         <div class="top-actions">
           <span class="version-pill" id="version-label">v0</span>
           <button class="button button-ghost" id="help-button" title="使用说明">？怎么用</button>
+          <button class="button button-ghost" id="external-button" title="读取公司本地数据库并对比差异">⇄ 外部库对比</button>
           <button class="button button-ghost" id="about-button" title="关于本软件">关于</button>
           <button class="button button-ghost" id="auth-button" title="管理员口令">🔒 解锁管理</button>
           <button class="button button-dark" id="refresh-button">↻ 刷新数据</button>
@@ -102,7 +103,7 @@
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v3 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v4 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 
@@ -193,6 +194,7 @@
           <option value="movement">出入库 / 损耗</option>
           <option value="adjust">盘点调整</option>
           <option value="import">导入</option>
+          <option value="external_sync">外部数据库导入</option>
           <option value="restore">恢复备份</option>
         </select>
         <span class="muted" id="audit-count"></span>
@@ -246,6 +248,71 @@
       <div class="modal-header"><div><p class="eyebrow">软件信息</p><h2>关于 · 仓库同步系统</h2></div><button class="icon-button" data-close-modal>×</button></div>
       <div id="about-content" class="about-grid"></div>
       <div class="modal-actions"><button type="button" class="button button-primary" data-close-modal>关闭</button></div>
+    </div>
+  </div>
+
+  <!-- 外部数据库对比与导入 -->
+  <div class="modal hidden" id="external-modal">
+    <div class="modal-card modal-wide">
+      <div class="modal-header"><div><p class="eyebrow">公司本地数据库 · 只读对比</p><h2>外部数据对比与导入</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <p class="muted">只读读取公司本地 SQLite 数据库 / JSON / CSV，按字段映射与本系统库存对比；勾选「有差异」或「仅外部有」的记录后人工确认导入（新增 / 更新资料 / 盘点调整库存），<b>不会修改源数据库</b>。</p>
+      <div class="ext-grid">
+        <label class="block-label">来源类型
+          <select id="ext-kind">
+            <option value="sqlite">SQLite 数据库文件（只读）</option>
+            <option value="json">JSON 文件 / 文本</option>
+            <option value="csv">CSV 文件 / 文本</option>
+          </select>
+        </label>
+        <label class="block-label" id="ext-path-wrap">SQLite 文件路径
+          <input id="ext-path" placeholder="例如 D:\公司数据\仓库.db">
+        </label>
+        <label class="block-label hidden" id="ext-file-wrap">选择 JSON / CSV 文件
+          <input id="ext-file" type="file" accept=".json,.csv,.txt,application/json,text/csv,text/plain">
+        </label>
+        <label class="block-label hidden" id="ext-table-wrap">数据表
+          <select id="ext-table"></select>
+        </label>
+        <label class="block-label hidden" id="ext-query-wrap">只读查询（可选，仅 SELECT）
+          <input id="ext-query" placeholder="例如 SELECT 编码, 名称, 库存 FROM 物料表">
+        </label>
+        <label class="block-label hidden ext-wide" id="ext-text-wrap">粘贴 JSON / CSV 文本
+          <textarea id="ext-content" rows="3" placeholder="也可以直接粘贴内容；CSV 第一行需为表头"></textarea>
+        </label>
+      </div>
+      <div class="ext-actions">
+        <button type="button" class="button button-primary" id="ext-read-btn">读取数据并对比</button>
+        <button type="button" class="button button-ghost hidden" id="ext-schema-btn">读取表结构</button>
+        <span class="muted" id="ext-status"></span>
+      </div>
+      <div id="ext-mapping-wrap" class="hidden">
+        <h3 class="ext-h3">字段映射（外部列 → 本系统字段；未映射的字段不会参与对比）</h3>
+        <div id="ext-mapping" class="ext-mapping"></div>
+        <div class="ext-actions"><button type="button" class="button button-ghost" id="ext-remap-btn">按当前映射重新对比</button></div>
+      </div>
+      <div id="ext-result" class="hidden">
+        <div id="ext-summary" class="ext-summary"></div>
+        <div id="ext-errors" class="ext-errors"></div>
+        <div class="ext-table-wrap">
+          <table class="ext-table">
+            <thead><tr><th><input type="checkbox" id="ext-select-all" title="全选可导入项"></th><th>编码</th><th>名称</th><th>对比结果</th><th>差异 / 说明</th></tr></thead>
+            <tbody id="ext-tbody"></tbody>
+          </table>
+        </div>
+        <div id="ext-local-only" class="muted ext-local-only"></div>
+        <div class="ext-actions">
+          <button type="button" class="button button-primary" id="ext-apply-btn">确认导入所选（0）</button>
+          <span class="muted">只导入打勾的行；库存变化会按「盘点调整」写入流水和审计；仅本地有的记录不会被改动。</span>
+        </div>
+      </div>
+      <div class="ext-sources-box">
+        <h3 class="ext-h3">已保存的映射配置</h3>
+        <div class="ext-source-form">
+          <input id="ext-source-name" placeholder="配置名称，例如：公司 ERP 库存表">
+          <button type="button" class="button button-ghost" id="ext-save-source">保存当前配置</button>
+        </div>
+        <div id="ext-sources" class="ext-sources"><span class="muted">暂无保存的配置</span></div>
+      </div>
     </div>
   </div>
 

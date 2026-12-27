@@ -3,20 +3,22 @@ const state = {
   summary: null,
   audit: { items: [], total: 0, has_more: false, offset: 0 },
   version: 0,
+  epoch: '',
   polling: false,
   token: localStorage.getItem('warehouse_auth_token') || '',
   authRequired: false,
   authenticated: false,
   about: null,
-  movement: { partId: null, kind: 'inbound' },
-  adjustPartId: null,
+  movement: { partId: null, kind: 'inbound', version: null },
+  adjustSnapshot: null,
+  external: null,
 };
 const SYNC_INTERVAL_MS = 2000;
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
 const number = (value) => Number(value || 0).toLocaleString('zh-CN');
 const money = (value) => '¥' + Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', restore: '恢复备份', import: '导入 CSV' };
+const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入' };
 const KIND_LABELS = { inbound: '入库', outbound: '出库', loss: '损耗' };
 const REASONS = {
   inbound: ['采购入库', '退货入库', '其他'],
@@ -95,10 +97,12 @@ async function handleAuthButton() {
 
 /* ---------------- 仪表盘 ---------------- */
 async function loadDashboard() {
-  const [summary, parts, audit] = await Promise.all([api('/api/summary'), api('/api/parts'), api('/api/audit?limit=6')]);
+  const data = await api('/api/dashboard?audit_limit=6');
+  const summary = data.summary;
   state.summary = summary;
-  state.parts = parts.items;
-  state.version = summary.version;
+  state.parts = data.parts;
+  state.version = data.version;
+  state.epoch = data.epoch || '';
   $('#part-count').textContent = number(summary.part_count);
   $('#total-stock').textContent = number(summary.total_stock);
   $('#total-value').textContent = money(summary.total_value);
@@ -111,7 +115,7 @@ async function loadDashboard() {
   renderWarehouse(summary.warehouses);
   renderLoss(summary.loss_reasons);
   renderParts();
-  renderAudit(audit.items.slice(0, 5));
+  renderAudit((data.audit.items || []).slice(0, 5));
   updateWarehouses(summary.warehouses);
 }
 
@@ -119,8 +123,13 @@ async function pollForChanges() {
   if (state.polling || document.visibilityState === 'hidden') return;
   state.polling = true;
   try {
-    const result = await api(`/api/sync?since_version=${encodeURIComponent(state.version)}`);
-    if (result.current_version > state.version && result.changes?.length) {
+    const previousVersion = state.version;
+    const previousEpoch = state.epoch;
+    const result = await api(`/api/sync?since_version=${encodeURIComponent(previousVersion)}`);
+    if (result.epoch !== previousEpoch || result.current_version < previousVersion) {
+      await loadDashboard();
+      showToast('检测到服务端数据已重置或从备份恢复，已全部刷新');
+    } else if (result.current_version > state.version && result.changes?.length) {
       await loadDashboard();
       showToast('已同步其他设备的最新变更');
     }
@@ -281,14 +290,17 @@ async function submitPart(event) {
 async function deletePart(id) {
   const part = state.parts.find((item) => item.id === id);
   if (!part) return;
-  if (!confirm(`确定删除「${part.name}」（${part.code}）吗？\n删除后列表不再显示，但审计记录会保留。`)) return;
+  const stockWarn = part.stock > 0 ? `\n注意：该零部件仍有库存 ${part.stock} ${part.unit || '件'}。` : '';
+  if (!confirm(`确定删除「${part.name}」（${part.code}）吗？${stockWarn}\n删除后列表不再显示，但审计记录会保留。`)) return;
   try {
-    await api(`/api/parts/${id}`, { method: 'DELETE' });
+    await api(`/api/parts/${id}?version=${encodeURIComponent(part.version)}`, { method: 'DELETE' });
     showToast('零部件已删除');
     await loadDashboard();
-  } catch (error) { showToast(error.message, true); }
+  } catch (error) {
+    showToast(error.message, true);
+    if (/其他设备|版本|已被/.test(error.message)) { try { await loadDashboard(); } catch (e) { /* ignore */ } }
+  }
 }
-
 /* ---------------- 入库 / 出库 / 损耗 ---------------- */
 function updateReasonOptions() {
   const kind = state.movement.kind;
@@ -298,7 +310,7 @@ function updateReasonOptions() {
 function openMovement(id) {
   const part = state.parts.find((item) => item.id === id);
   if (!part) return;
-  state.movement = { partId: id, kind: 'inbound' };
+  state.movement = { partId: id, kind: 'inbound', version: part.version };
   $('#movement-title').textContent = '登记库存变更';
   $('#movement-part').textContent = `${part.name}（${part.code}） · 当前库存 ${part.stock} ${part.unit || '件'}`;
   document.querySelectorAll('#kind-buttons .kind-button').forEach((button) => button.classList.toggle('active', button.dataset.kind === 'inbound'));
@@ -325,14 +337,19 @@ async function submitMovement() {
   try {
     await api(`/api/parts/${part.id}/movements`, {
       method: 'POST',
-      body: JSON.stringify({ kind: state.movement.kind, quantity, reason, note, version: part.version, request_id: `web-${Date.now()}-${part.id}` }),
+      body: JSON.stringify({ kind: state.movement.kind, quantity, reason, note, version: state.movement.version, request_id: `web-${Date.now()}-${part.id}` }),
     });
     closeModal($('#movement-modal'));
     showToast(`${KIND_LABELS[state.movement.kind]} ${quantity} ${part.unit || '件'} 已记录`);
     await loadDashboard();
   } catch (error) {
     $('#movement-error').textContent = error.message;
-    if (/其他设备|版本/.test(error.message)) { try { await loadDashboard(); } catch (e) { /* ignore */ } }
+    if (/其他设备|版本|已被/.test(error.message)) {
+      try {
+        await loadDashboard();
+        $('#movement-error').textContent = error.message + '（已刷新最新库存，请关闭后重新登记）';
+      } catch (e) { /* ignore */ }
+    }
   }
 }
 
@@ -340,7 +357,7 @@ async function submitMovement() {
 function openAdjust(id) {
   const part = state.parts.find((item) => item.id === id);
   if (!part) return;
-  state.adjustPartId = id;
+  state.adjustSnapshot = { id: part.id, version: part.version, stock: part.stock, name: part.name, code: part.code, unit: part.unit || '件' };
   $('#adjust-part').textContent = `${part.name}（${part.code}） · 当前账面库存 ${part.stock} ${part.unit || '件'}`;
   $('#adjust-stock').value = part.stock;
   $('#adjust-reason').value = '';
@@ -350,21 +367,32 @@ function openAdjust(id) {
   setTimeout(() => $('#adjust-stock').focus(), 60);
 }
 async function submitAdjust() {
-  const part = state.parts.find((item) => item.id === state.adjustPartId);
-  if (!part) { $('#adjust-error').textContent = '零部件不存在，请刷新'; return; }
-  const stock = Number($('#adjust-stock').value);
-  if (!Number.isInteger(stock) || stock < 0) { $('#adjust-error').textContent = '盘点数量必须是 ≥ 0 的整数'; return; }
+  const snap = state.adjustSnapshot;
+  if (!snap) { $('#adjust-error').textContent = '请关闭后重新打开盘点窗口'; return; }
+  const raw = $('#adjust-stock').value.trim();
+  if (raw === '') { $('#adjust-error').textContent = '请输入盘点后的实际库存'; return; }
+  if (!/^\d+$/.test(raw)) { $('#adjust-error').textContent = '盘点数量必须是非负整数'; return; }
+  const stock = Number(raw);
+  if (!Number.isSafeInteger(stock) || stock < 0) { $('#adjust-error').textContent = '盘点数量必须是非负整数'; return; }
+  if (stock === snap.stock) { $('#adjust-error').textContent = `盘点数量与账面库存（${snap.stock} ${snap.unit}）一致，无需调整`; return; }
+  if (stock === 0 && snap.stock > 0 && !confirm(`确定把「${snap.name}」的库存从 ${snap.stock} ${snap.unit} 调整为 0 吗？`)) return;
   try {
-    await api(`/api/parts/${part.id}/adjust`, {
+    await api(`/api/parts/${snap.id}/adjust`, {
       method: 'POST',
-      body: JSON.stringify({ stock, reason: $('#adjust-reason').value.trim(), version: part.version }),
+      body: JSON.stringify({ stock, reason: $('#adjust-reason').value.trim(), version: snap.version }),
     });
     closeModal($('#adjust-modal'));
-    showToast(`盘点调整完成：${part.stock} → ${stock}`);
+    showToast(`盘点调整完成：${snap.stock} → ${stock}`);
+    state.adjustSnapshot = null;
     await loadDashboard();
   } catch (error) {
     $('#adjust-error').textContent = error.message;
-    if (/其他设备|版本/.test(error.message)) { try { await loadDashboard(); } catch (e) { /* ignore */ } }
+    if (/其他设备|版本|已被/.test(error.message)) {
+      try {
+        await loadDashboard();
+        $('#adjust-error').textContent = error.message + '（已刷新最新库存，请关闭后重新打开盘点）';
+      } catch (e) { /* ignore */ }
+    }
   }
 }
 
@@ -431,11 +459,12 @@ async function handleImportFile(event) {
   const file = event.target.files?.[0];
   event.target.value = '';
   if (!file) return;
-  if (!confirm(`确定从「${file.name}」导入零部件吗？\n· 新编码会新增；已存在的编码会更新资料；\n· 库存不一致会按盘点调整写入流水和审计。`)) return;
+  if (!confirm(`确定从「${file.name}」导入零部件吗？\n· 新编码会新增；已存在的编码会更新资料；\n· 每行要么整行成功，要么整行不生效。`)) return;
+  const applyStock = confirm('导入时是否同时按 CSV 中的库存做盘点调整？\n\n点「确定」= 同时调整库存（写入流水和审计）\n点「取消」= 仅更新资料，不动库存（推荐）');
   try {
     const text = await file.text();
-    const result = await api('/api/import/parts', { method: 'POST', body: JSON.stringify({ csv: text }) });
-    let message = `导入完成：新增 ${result.created} 条，更新 ${result.updated} 条`;
+    const result = await api('/api/import/parts', { method: 'POST', body: JSON.stringify({ csv: text, apply_stock: applyStock }) });
+    let message = `导入完成：新增 ${result.created} 条，更新 ${result.updated} 条` + (result.adjusted ? `，盘点调整 ${result.adjusted} 条` : '');
     if (result.errors.length) message += `，失败 ${result.errors.length} 条（第 ${result.errors[0].line} 行：${result.errors[0].message}）`;
     showToast(message, result.errors.length > 0);
     await loadDashboard();
@@ -477,6 +506,207 @@ async function openAbout() {
       <div class="about-row"><span>授权</span><span>${esc(about.license || '')}</span></div>`;
     $('#about-modal').classList.remove('hidden');
   } catch (error) { showToast(error.message, true); }
+}
+
+/* ---------------- 外部数据库对比（v4） ---------------- */
+function externalState() {
+  if (!state.external) state.external = { kind: 'sqlite', columns: [], mapping: {}, fieldDefs: [], records: [], compare: null, errors: [], selected: new Set(), sources: [] };
+  return state.external;
+}
+function openExternal() {
+  $('#external-modal').classList.remove('hidden');
+  syncExternalKind();
+  loadExternalSources();
+}
+function syncExternalKind() {
+  const kind = $('#ext-kind').value; externalState().kind = kind;
+  const isSqlite = kind === 'sqlite';
+  $('#ext-path-wrap').classList.toggle('hidden', !isSqlite);
+  $('#ext-schema-btn').classList.toggle('hidden', !isSqlite);
+  $('#ext-table-wrap').classList.toggle('hidden', !isSqlite);
+  $('#ext-query-wrap').classList.toggle('hidden', !isSqlite);
+  $('#ext-file-wrap').classList.toggle('hidden', isSqlite);
+  $('#ext-text-wrap').classList.toggle('hidden', isSqlite);
+}
+async function loadExternalSources() {
+  try {
+    const data = await api('/api/external/sources');
+    externalState().sources = data.items || [];
+    renderExternalSources();
+  } catch (error) {
+    $('#ext-sources').innerHTML = `<span class="muted">${esc(error.message)}</span>`;
+  }
+}
+function renderExternalSources() {
+  const items = externalState().sources; const box = $('#ext-sources');
+  if (!items.length) { box.innerHTML = '<span class="muted">暂无保存的配置</span>'; return; }
+  const kindLabel = { sqlite: 'SQLite', json: 'JSON', csv: 'CSV' };
+  box.innerHTML = items.map((item) => `<div class="ext-source-item"><div><b>${esc(item.name)}</b><span class="meta">${esc(kindLabel[item.kind] || item.kind)} · ${esc(item.table_name || (item.path ? item.path : '粘贴文本'))}${item.query ? ' · 自定义查询' : ''}</span></div><div class="ops"><button class="button button-ghost" data-ext-load="${item.id}">载入</button><button class="button button-ghost" data-ext-del="${item.id}">删除</button></div></div>`).join('');
+}
+async function readExternalSchema() {
+  const path = $('#ext-path').value.trim();
+  if (!path) { showToast('请先填写 SQLite 文件路径', true); return; }
+  try {
+    $('#ext-status').textContent = '正在读取表结构…';
+    const schema = await api('/api/external/schema', { method: 'POST', body: JSON.stringify({ kind: 'sqlite', path }) });
+    const tables = schema.tables || [];
+    $('#ext-table').innerHTML = '<option value="">（请选择数据表）</option>' + tables.map((t) => `<option value="${esc(t.name)}">${esc(t.name)}（${esc(t.row_count ?? 0)} 行）</option>`).join('');
+    $('#ext-status').textContent = `读取到 ${tables.length} 个数据表，请选择后点击“读取数据并对比”。`;
+  } catch (error) { $('#ext-status').textContent = ''; showToast(error.message, true); }
+}
+function currentExternalMapping() {
+  const map = {};
+  document.querySelectorAll('#ext-mapping select').forEach((sel) => { if (sel.value) map[sel.dataset.field] = sel.value; });
+  return map;
+}
+function renderExternalMapping() {
+  const ext = externalState(); const box = $('#ext-mapping-wrap');
+  if (!ext.fieldDefs.length) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  $('#ext-mapping').innerHTML = ext.fieldDefs.map((def) => `<label class="ext-map-item"><span>${esc(def.label)}${def.required ? ' *' : ''}</span><select data-field="${esc(def.field)}"><option value="">（不映射）</option>${ext.columns.map((col) => `<option value="${esc(col)}" ${ext.mapping[def.field] === col ? 'selected' : ''}>${esc(col)}</option>`).join('')}</select></label>`).join('');
+}
+function fillExternalRead(read, kind) {
+  const ext = externalState();
+  ext.kind = kind; ext.columns = read.columns || []; ext.mapping = read.mapping || {}; ext.fieldDefs = read.field_defs || [];
+  ext.records = read.records || []; ext.errors = read.errors || [];
+  renderExternalMapping();
+}
+async function doExternalRead(useMapping) {
+  const kind = $('#ext-kind').value; const ext = externalState();
+  const payload = { kind, limit: 5000 };
+  if (kind === 'sqlite') {
+    payload.path = $('#ext-path').value.trim();
+    payload.table = $('#ext-table').value || '';
+    payload.query = $('#ext-query').value.trim();
+    if (!payload.path) { showToast('请填写 SQLite 文件路径', true); return; }
+    if (!payload.table && !payload.query) { showToast('请先点击“读取表结构”并选择数据表，或填写只读查询', true); return; }
+  } else {
+    payload.content = $('#ext-content').value;
+    if (!payload.content.trim()) { showToast('请选择文件或粘贴 JSON / CSV 文本', true); return; }
+  }
+  if (useMapping) payload.mapping = currentExternalMapping();
+  try {
+    $('#ext-status').textContent = '正在读取外部数据…';
+    const read = await api('/api/external/read', { method: 'POST', body: JSON.stringify(payload) });
+    fillExternalRead(read, kind);
+    if (!ext.records.length) {
+      ext.compare = null; ext.selected.clear();
+      $('#ext-result').classList.remove('hidden');
+      $('#ext-summary').innerHTML = '';
+      $('#ext-errors').innerHTML = ext.errors.length ? `<b>以下 ${ext.errors.length} 行未通过校验，已跳过：</b>` + ext.errors.slice(0, 12).map((e) => `<div>· ${esc(e.message)}</div>`).join('') : '';
+      $('#ext-tbody').innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:22px">没有可对比的有效记录</td></tr>';
+      $('#ext-local-only').textContent = ''; renderExternalApplyButton();
+      $('#ext-status').textContent = `读取原始 ${read.raw_count} 行，映射后 0 条有效记录`;
+      return;
+    }
+    await doExternalCompare(read);
+  } catch (error) { $('#ext-status').textContent = ''; showToast(error.message, true); }
+}
+async function doExternalCompare(read) {
+  const ext = externalState();
+  try {
+    $('#ext-status').textContent = '正在与本地库存对比…';
+    const compare = await api('/api/compare', { method: 'POST', body: JSON.stringify({ records: ext.records }) });
+    ext.compare = compare; ext.selected.clear();
+    renderExternalCompare();
+    $('#ext-status').textContent = `读取原始 ${read ? read.raw_count : ext.records.length} 行，映射后 ${ext.records.length} 条，跳过 ${ext.errors.length} 条`;
+  } catch (error) { $('#ext-status').textContent = ''; showToast(error.message, true); }
+}
+function extValueText(value) { return value === null || value === undefined || value === '' ? '（空）' : String(value); }
+function renderExternalCompare() {
+  const ext = externalState(); const compare = ext.compare;
+  if (!compare) return;
+  $('#ext-result').classList.remove('hidden');
+  $('#ext-summary').innerHTML = [
+    `<span class="ext-chip">外部有效记录<b>${number(compare.external_count)}</b></span>`,
+    `<span class="ext-chip">本地零部件<b>${number(compare.local_count)}</b></span>`,
+    `<span class="ext-chip ok">一致<b>${number(compare.same_count)}</b></span>`,
+    `<span class="ext-chip changed">有差异<b>${number(compare.changed_count)}</b></span>`,
+    `<span class="ext-chip warn">仅外部有<b>${number(compare.external_only_count)}</b></span>`,
+    `<span class="ext-chip">仅本地有<b>${number(compare.local_only_count)}</b></span>`,
+  ].join('');
+  $('#ext-errors').innerHTML = ext.errors.length ? `<b>以下 ${ext.errors.length} 行未通过校验，已跳过：</b>` + ext.errors.slice(0, 12).map((e) => `<div>· ${esc(e.message)}</div>`).join('') + (ext.errors.length > 12 ? '<div>…</div>' : '') : '';
+  const items = compare.items || [];
+  $('#ext-tbody').innerHTML = items.length ? items.map((item) => {
+    const selectable = item.status === 'changed' || item.status === 'external_only';
+    let detail = '';
+    if (item.status === 'changed') {
+      detail = Object.keys(item.differences || {}).map((field) => { const diff = item.differences[field]; return `<span class="ext-diff"><code>${esc(diff.label || field)}</code> 本地 <b>${esc(extValueText(diff.local))}</b> → 外部 <b>${esc(extValueText(diff.external))}</b></span>`; }).join('');
+    } else if (item.status === 'external_only') {
+      const record = item.external || {};
+      detail = `<span class="ext-diff">仅外部存在：库存 <b>${esc(extValueText(record.stock))}</b>，仓库 <b>${esc(extValueText(record.warehouse))}</b>${record.supplier ? `，供应商 <b>${esc(record.supplier)}</b>` : ''}</span>`;
+    } else { detail = '<span class="muted">已映射字段一致</span>'; }
+    const badge = { changed: '有差异', external_only: '仅外部有 · 可新增', same: '一致' }[item.status] || item.status;
+    return `<tr><td><input type="checkbox" class="ext-check" data-code="${esc(item.code)}" ${selectable ? '' : 'disabled'} ${ext.selected.has(item.code) ? 'checked' : ''}></td><td><code>${esc(item.code)}</code></td><td>${esc(item.name)}</td><td><span class="ext-badge ${esc(item.status)}">${badge}</span></td><td>${detail}</td></tr>`;
+  }).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:22px">暂无可对比记录</td></tr>';
+  const localOnly = compare.local_only || [];
+  $('#ext-local-only').textContent = localOnly.length ? `仅本地有的零部件 ${localOnly.length} 件（不会被修改）：` + localOnly.slice(0, 12).map((p) => `${p.code} ${p.name}（库存 ${p.stock}）`).join('、') + (localOnly.length > 12 ? ' …' : '') : '';
+  renderExternalApplyButton();
+}
+function renderExternalApplyButton() {
+  const ext = externalState(); const count = ext.selected.size;
+  const btn = $('#ext-apply-btn'); btn.textContent = `确认导入所选（${count}）`; btn.disabled = count === 0;
+  const boxes = [...document.querySelectorAll('#ext-tbody .ext-check:not(:disabled)')];
+  const checked = boxes.filter((box) => box.checked).length;
+  const master = $('#ext-select-all'); master.checked = boxes.length > 0 && checked === boxes.length; master.indeterminate = checked > 0 && checked < boxes.length; master.disabled = boxes.length === 0;
+}
+async function applyExternalSelection() {
+  const ext = externalState();
+  if (!ext.compare || !ext.records.length) return;
+  const selected = [...ext.selected];
+  if (!selected.length) { showToast('请先勾选要导入的记录', true); return; }
+  const sourceName = $('#ext-source-name').value.trim() || '外部数据库';
+  if (!confirm(`确定把选中的 ${selected.length} 条外部记录导入本系统吗？\n· 仅外部有 → 新增零部件\n· 有差异 → 更新资料 / 按盘点调整库存\n· 每次库存调整都会写入流水和审计\n· 来源标记：${sourceName}`)) return;
+  try {
+    const result = await api('/api/external/apply', { method: 'POST', body: JSON.stringify({ records: ext.records, selected, expected_local_version: ext.compare.local_version, source_label: sourceName }) });
+    let msg = `外部导入完成：新增 ${result.created}，更新资料 ${result.updated}，盘点调整 ${result.adjusted}`;
+    if (result.errors && result.errors.length) msg += `，失败 ${result.errors.length}（${result.errors[0].code}: ${result.errors[0].message}）`;
+    showToast(msg, result.errors && result.errors.length > 0);
+    await loadDashboard();
+    await doExternalCompare();
+  } catch (error) {
+    showToast(error.message, true);
+    if (/发生变化|版本|其他设备/.test(error.message)) { try { await loadDashboard(); } catch (e) { /* ignore */ } }
+  }
+}
+async function saveExternalSource() {
+  const name = $('#ext-source-name').value.trim();
+  if (!name) { showToast('请先填写配置名称', true); return; }
+  const kind = $('#ext-kind').value;
+  const payload = { name, kind, path: $('#ext-path').value.trim(), table: $('#ext-table').value || '', query: $('#ext-query').value.trim(), mapping: currentExternalMapping() };
+  try { await api('/api/external/sources', { method: 'POST', body: JSON.stringify(payload) }); showToast('配置已保存'); await loadExternalSources(); }
+  catch (error) { showToast(error.message, true); }
+}
+async function doExternalReadWithMapping(mapping) {
+  const kind = $('#ext-kind').value;
+  const payload = { kind, limit: 5000, mapping: mapping || {} };
+  if (kind === 'sqlite') {
+    payload.path = $('#ext-path').value.trim(); payload.table = $('#ext-table').value || ''; payload.query = $('#ext-query').value.trim();
+    if (!payload.path) { showToast('请填写 SQLite 文件路径', true); return; }
+  } else {
+    payload.content = $('#ext-content').value;
+    if (!payload.content.trim()) { showToast('该配置为文件来源，请重新选择文件或粘贴内容后再读取', true); return; }
+  }
+  try {
+    const read = await api('/api/external/read', { method: 'POST', body: JSON.stringify(payload) });
+    fillExternalRead(read, kind);
+    await doExternalCompare(read);
+  } catch (error) { showToast(error.message, true); }
+}
+function loadExternalSource(source) {
+  $('#ext-kind').value = source.kind; syncExternalKind();
+  $('#ext-path').value = source.path || '';
+  $('#ext-query').value = source.query || '';
+  $('#ext-source-name').value = source.name || '';
+  $('#ext-content').value = '';
+  if (source.kind === 'sqlite' && source.table_name) $('#ext-table').innerHTML = `<option value="${esc(source.table_name)}">${esc(source.table_name)}</option>`;
+  $('#ext-table').value = source.table_name || '';
+  doExternalReadWithMapping(source.mapping || {});
+}
+async function deleteExternalSource(id) {
+  if (!confirm('确定删除这条保存的映射配置吗？')) return;
+  try { await api(`/api/external/sources/${id}`, { method: 'DELETE' }); showToast('配置已删除'); await loadExternalSources(); }
+  catch (error) { showToast(error.message, true); }
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -535,6 +765,33 @@ $('#copy-url').addEventListener('click', () => copyText(state.lanUrl || $('#acce
 $('#toggle-all-urls').addEventListener('click', () => $('#access-all').classList.toggle('hidden'));
 $('#qty-minus').addEventListener('click', () => { const input = $('#movement-quantity'); input.value = Math.max(1, (Number(input.value) || 1) - 1); });
 $('#qty-plus').addEventListener('click', () => { const input = $('#movement-quantity'); input.value = Math.min(999999, (Number(input.value) || 0) + 1); });
+
+$('#external-button').addEventListener('click', openExternal);
+$('#ext-kind').addEventListener('change', () => { syncExternalKind(); $('#ext-result').classList.add('hidden'); $('#ext-mapping-wrap').classList.add('hidden'); $('#ext-status').textContent = ''; });
+$('#ext-schema-btn').addEventListener('click', readExternalSchema);
+$('#ext-read-btn').addEventListener('click', () => doExternalRead(false));
+$('#ext-remap-btn').addEventListener('click', () => doExternalRead(true));
+$('#ext-file').addEventListener('change', async (event) => { const file = event.target.files?.[0]; if (!file) return; $('#ext-content').value = await file.text(); showToast('已读取文件内容，可点击“读取数据并对比”'); });
+$('#ext-apply-btn').addEventListener('click', applyExternalSelection);
+$('#ext-save-source').addEventListener('click', saveExternalSource);
+$('#ext-select-all').addEventListener('change', (event) => {
+  const ext = externalState();
+  document.querySelectorAll('#ext-tbody .ext-check:not(:disabled)').forEach((box) => { box.checked = event.target.checked; const code = box.dataset.code; if (box.checked) ext.selected.add(code); else ext.selected.delete(code); });
+  renderExternalApplyButton();
+});
+document.addEventListener('change', (event) => {
+  const box = event.target.closest?.('.ext-check');
+  if (!box) return;
+  const ext = externalState();
+  if (box.checked) ext.selected.add(box.dataset.code); else ext.selected.delete(box.dataset.code);
+  renderExternalApplyButton();
+});
+document.addEventListener('click', (event) => {
+  const loadBtn = event.target.closest?.('[data-ext-load]');
+  const delBtn = event.target.closest?.('[data-ext-del]');
+  if (loadBtn) { const source = externalState().sources.find((item) => item.id === Number(loadBtn.dataset.extLoad)); if (source) loadExternalSource(source); }
+  if (delBtn) deleteExternalSource(Number(delBtn.dataset.extDel));
+});
 
 (async function init() {
   try {

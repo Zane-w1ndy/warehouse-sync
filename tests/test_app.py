@@ -77,6 +77,86 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(svg.startswith("<svg"))
         self.assertEqual(len(_qr_matrix("http://192.168.1.36:8765/")), 25)
 
+    def test_restore_invalid_schema_keeps_data_and_epoch_changes(self):
+        import os
+        import sqlite3
+        import tempfile
+        from server import AppError
+        epoch_before = self.store.epoch()
+        backup = self.store.backup_bytes()
+        part = self.store.list_parts()[0]
+        self.store.adjust_stock(part["id"], {"stock": part["stock"] + 1, "version": part["version"], "reason": "调整"})
+        fd, path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        probe = sqlite3.connect(path)
+        probe.execute("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT)")
+        probe.commit()
+        probe.close()
+        with open(path, "rb") as handle:
+            bad = handle.read()
+        os.remove(path)
+        with self.assertRaises(AppError):
+            self.store.restore_from_bytes(bad)
+        current = [item for item in self.store.list_parts() if item["id"] == part["id"]][0]
+        self.assertEqual(current["stock"], part["stock"] + 1)
+        restored = self.store.restore_from_bytes(backup)
+        self.assertTrue(restored["restored"])
+        self.assertNotEqual(restored["epoch"], epoch_before)
+        self.assertEqual(self.store.epoch(), restored["epoch"])
+        state = self.store.sync_state(999999)
+        self.assertEqual(state["epoch"], restored["epoch"])
+        self.assertEqual(state["changes"], [])
+
+    def test_csv_import_is_atomic_and_stock_mode_is_explicit(self):
+        part = self.store.list_parts()[0]
+        result = self.store.import_parts_csv(f"编码,名称,库存\n{part['code']},改名失败,abc\n")
+        self.assertEqual(len(result["errors"]), 1)
+        current = [item for item in self.store.list_parts() if item["id"] == part["id"]][0]
+        self.assertEqual(current["name"], part["name"])
+        result = self.store.import_parts_csv(f"编码,名称,库存\n{part['code']},改名小数,3.9\n")
+        self.assertEqual(len(result["errors"]), 1)
+        current = [item for item in self.store.list_parts() if item["id"] == part["id"]][0]
+        self.assertEqual(current["name"], part["name"])
+        result = self.store.import_parts_csv(f"编码,名称,库存\n{part['code']},仅改名字,999\n")
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["adjusted"], 0)
+        current = [item for item in self.store.list_parts() if item["id"] == part["id"]][0]
+        self.assertEqual(current["name"], "仅改名字")
+        self.assertEqual(current["stock"], part["stock"])
+        result = self.store.import_parts_csv(f"编码,库存\n{part['code']},50\n", apply_stock=True)
+        self.assertEqual(result["adjusted"], 1)
+        current = [item for item in self.store.list_parts() if item["id"] == part["id"]][0]
+        self.assertEqual(current["stock"], 50)
+
+    def test_csv_version_mismatch_is_rejected(self):
+        part = self.store.list_parts()[0]
+        stale = part["version"]
+        self.store.adjust_stock(part["id"], {"stock": part["stock"] + 2, "version": stale, "reason": "调整"})
+        result = self.store.import_parts_csv(f"编码,名称,版本\n{part['code']},旧表改名,{stale}\n")
+        self.assertEqual(len(result["errors"]), 1)
+        current = [item for item in self.store.list_parts() if item["id"] == part["id"]][0]
+        self.assertEqual(current["name"], part["name"])
+        self.assertEqual(current["stock"], part["stock"] + 2)
+
+    def test_delete_requires_current_version(self):
+        from server import ConflictError
+        part = self.store.list_parts()[0]
+        moved = self.store.adjust_stock(part["id"], {"stock": part["stock"] + 1, "version": part["version"], "reason": "调整"})
+        with self.assertRaises(ConflictError):
+            self.store.delete_part(part["id"], "tester", part["version"])
+        deleted = self.store.delete_part(part["id"], "tester", moved["part"]["version"])
+        self.assertTrue(deleted["deleted"])
+
+    def test_dashboard_snapshot_and_sync_epoch(self):
+        data = self.store.dashboard()
+        self.assertEqual(data["version"], data["summary"]["version"])
+        self.assertEqual(data["epoch"], data["summary"]["epoch"])
+        self.assertEqual(len(data["parts"]), data["summary"]["part_count"])
+        self.assertIn("items", data["audit"])
+        state = self.store.sync_state(0)
+        self.assertEqual(state["epoch"], data["epoch"])
+        self.assertEqual(state["current_version"], data["version"])
+
 
 class HttpTests(unittest.TestCase):
     def setUp(self):
@@ -130,6 +210,29 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertTrue(svg.startswith(b"<svg"))
         self.assertEqual(self.request("GET", "/api/auth/status")[1]["required"], False)
+
+    def test_dashboard_sync_and_adjust_validation(self):
+        status, dashboard = self.request("GET", "/api/dashboard")
+        self.assertEqual(status, 200)
+        self.assertIn("epoch", dashboard)
+        self.assertEqual(dashboard["version"], dashboard["summary"]["version"])
+        self.assertEqual(len(dashboard["parts"]), dashboard["summary"]["part_count"])
+        status, sync = self.request("GET", "/api/sync?since_version=0")
+        self.assertEqual(status, 200)
+        self.assertEqual(sync["epoch"], dashboard["epoch"])
+        part = dashboard["parts"][0]
+        status, error = self.request("POST", f"/api/parts/{part['id']}/adjust", {"stock": "", "version": part["version"]})
+        self.assertEqual(status, 400)
+        status, error = self.request("POST", f"/api/parts/{part['id']}/adjust", {"stock": "3.5", "version": part["version"]})
+        self.assertEqual(status, 400)
+        status, adjusted = self.request("POST", f"/api/parts/{part['id']}/adjust", {"stock": part["stock"] + 1, "version": part["version"]})
+        self.assertEqual(status, 200)
+        latest_version = adjusted["part"]["version"]
+        status, deleted = self.request("DELETE", f"/api/parts/{part['id']}?version={part['version']}")
+        self.assertEqual(status, 409)
+        status, deleted = self.request("DELETE", f"/api/parts/{part['id']}?version={latest_version}")
+        self.assertEqual(status, 200)
+        self.assertTrue(deleted["deleted"])
 
 
 class AuthHttpTests(unittest.TestCase):

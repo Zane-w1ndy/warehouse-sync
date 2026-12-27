@@ -1,4 +1,4 @@
-# 仓库同步系统 · Warehouse Sync v3
+# 仓库同步系统 · Warehouse Sync v4
 
 > 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
 
@@ -41,6 +41,7 @@
   - 导出零部件清单 CSV、出入库流水 CSV（带 UTF-8 BOM，Excel 直接打开不乱码）；
   - 导入 CSV（按编码新增 / 更新资料，库存不一致自动按盘点调整写入审计）；
   - 下载 SQLite 数据库备份；从备份文件恢复（带完整性校验）。
+- **公司本地数据库对比（v4）**：右上角「⇄ 外部库对比」读取本地 SQLite / JSON / CSV（只读），自动字段映射，查看「一致 / 有差异 / 仅外部有 / 仅本地有」差异并勾选后人工确认导入；可保存映射配置。
 - **管理员口令（可选）**：防止同 Wi-Fi 下其他人随意修改数据。
 - **关于 / 帮助**：页面右上角「？怎么用」「关于」。
 
@@ -91,23 +92,26 @@ python server.py --host 0.0.0.0 --port 8765 --db .\warehouse.db --password 你�
 ## 六、开发者：测试与 API
 
 ```powershell
-python -m py_compile .\server.py .\tests\test_app.py
+python -m py_compile .\server.py .\external_db.py .\tests\test_app.py .\tests\test_external.py
 python -m unittest discover -s tests -v
 ```
 
 主要 API：
 
 - `GET /api/health` 服务状态与数据版本
-- `GET /api/summary` 库存概览（含 `total_value` 库存总金额）
+- `GET /api/summary` 库存概览（含 `total_value` 库存总金额、`epoch` 数据代际）
+- `GET /api/dashboard` 同一快照返回概览 + 零部件列表 + 最近审计（前端仪表盘使用）
 - `GET /api/parts` 查询零部件（`search` / `warehouse` / `status=low`）
-- `POST /api/parts`、`PUT /api/parts/{id}`、`DELETE /api/parts/{id}`
+- `POST /api/parts`、`PUT /api/parts/{id}`、`DELETE /api/parts/{id}?version=N`（删除校验版本）
 - `POST /api/parts/{id}/movements` 登记入库 / 出库 / 损耗（支持 `request_id` 幂等）
 - `POST /api/parts/{id}/adjust` 盘点调整
 - `GET /api/audit?limit=20&offset=0&action=` 分页 + 按类型筛选的审计日志
-- `GET /api/sync?since_version=0`、`POST /api/sync` 增量同步
+- `GET /api/sync?since_version=0`、`POST /api/sync` 增量同步（返回 `epoch`，恢复备份后前端自动全量刷新）
 - `POST /api/compare` 外部数据库 JSON 记录的只读差异对比（返回缺失 / 多出 / 字段差异）
-- `GET /api/export/parts.csv`、`GET /api/export/movements.csv`、`POST /api/import/parts`
+- `GET /api/export/parts.csv`（含版本列）、`GET /api/export/movements.csv`、`POST /api/import/parts`（`{csv, apply_stock}`，逐行原子导入）
 - `GET /api/backup.db`、`POST /api/restore`
 - `GET /api/qr.svg?text=...` 本地生成二维码 SVG
 - `GET /api/auth/status`、`POST /api/auth/login` 口令状态与解锁
 - `GET /api/about` 版本、数据文件路径、访问地址
+- `POST /api/external/schema`、`POST /api/external/read`、`POST /api/external/apply` 外部数据库只读读取、对比与人工确认导入
+- `GET/POST /api/external/sources`、`DELETE /api/external/sources/{id}` 保存的映射配置
