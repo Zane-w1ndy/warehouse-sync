@@ -1,6 +1,17 @@
-# 仓库同步系统 · Warehouse Sync v4
+# 仓库同步系统 · Warehouse Sync v5.0.0
 
-> 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
+> 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗、调拨或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
+
+## v5.0.0 新增能力
+
+- v4 数据库自动事务迁移到 v5，升级前自动保留 `.bak-v5-时间戳`，迁移后逐零件校验旧库存与库存单元合计。
+- 库位树和库存单元支持库位、批次、序列号、效期与 `available / quarantine / expired` 状态。
+- 调拨单、批量入库单、整单运费按金额或数量分摊、加权平均成本和出库成本结转。
+- 盘点单支持账面快照、实盘过账和一次性冲销，旧盘点调整接口继续兼容。
+- 预警中心支持低库存、过期/30 天内到期和关注清单。扫码支持零件编码与 `LOC:库位编码`。
+- 报表支持 7、30、90 天出库排行、周转天数、呆滞库存、库龄和每日快照。
+
+本版本参考 InvenTree（MIT）、openstock（MIT）和 GreaterWMS（Apache-2.0）的设计思路，代码独立编写，未复制代码。
 
 ---
 
@@ -28,7 +39,7 @@
 
 ---
 
-## 二、功能一览（v3）
+## 二、功能一览（v5）
 
 - **库存总览**：零部件种类、当前库存、库存预警、累计损耗、库存总金额（库存 × 单价）。
 - **零部件管理**：编码、名称、规格、仓库、批次、单位、单价、安全库存、供应商、库位、备注；搜索 / 按仓库 / 按预警状态筛选。
@@ -42,6 +53,10 @@
   - 导入 CSV（按编码新增 / 更新资料，库存不一致自动按盘点调整写入审计）；
   - 下载 SQLite 数据库备份；从备份文件恢复（带完整性校验）。
 - **公司本地数据库对比（v4）**：右上角「⇄ 外部库对比」读取本地 SQLite / JSON / CSV（只读），自动字段映射，查看「一致 / 有差异 / 仅外部有 / 仅本地有」差异并勾选后人工确认导入；可保存映射配置。
+- **库位与库存单元**：库存页签查看库位、库位码、批次、效期和隔离状态，所有可用量由服务端汇总。
+- **调拨与盘点**：作业页签支持源库位到目标库位的调拨，盘点单可录入实盘、过账并冲销。
+- **预警与报表**：预警页签显示缺口和效期，报表页签切换 7/30/90 天窗口。
+- **条码与标签**：搜索框回车可输入零件码或 `LOC:库位码` 定位，设置页可生成 A4 标签并调用浏览器打印。
 - **管理员口令（可选）**：防止同 Wi-Fi 下其他人随意修改数据。
 - **关于 / 帮助**：页面右上角「？怎么用」「关于」。
 
@@ -105,6 +120,14 @@ python -m unittest discover -s tests -v
 - `POST /api/parts`、`PUT /api/parts/{id}`、`DELETE /api/parts/{id}?version=N`（删除校验版本）
 - `POST /api/parts/{id}/movements` 登记入库 / 出库 / 损耗（支持 `request_id` 幂等）
 - `POST /api/parts/{id}/adjust` 盘点调整
+- `GET /api/locations`、`POST /api/locations` 库位树
+- `GET /api/stock` 库存单元分布
+- `POST /api/transfers`、`GET /api/transfers` 调拨与最近记录
+- `POST /api/inbound/batch` 批量入库和运费分摊
+- `GET /api/counts`、`POST /api/counts`、`GET /api/counts/{id}`、`POST /api/counts/{id}/post`、`POST /api/counts/{id}/reverse` 盘点单
+- `GET /api/alerts`、`POST /api/watch-list`、`DELETE /api/watch-list/{part_id}` 预警与关注清单
+- `GET /api/scan?code=...` 扫码解析
+- `GET /api/reports?days=7|30|90` 经营报表
 - `GET /api/audit?limit=20&offset=0&action=` 分页 + 按类型筛选的审计日志
 - `GET /api/sync?since_version=0`、`POST /api/sync` 增量同步（返回 `epoch`，恢复备份后前端自动全量刷新）
 - `POST /api/compare` 外部数据库 JSON 记录的只读差异对比（返回缺失 / 多出 / 字段差异）

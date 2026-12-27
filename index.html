@@ -11,7 +11,7 @@
   <div class="app-shell">
     <aside class="sidebar">
       <div class="brand"><div class="brand-mark">W</div><div><strong>Warehouse</strong><span>同步控制台</span></div></div>
-      <nav class="nav"><a class="nav-item active" href="#overview"><span>⌂</span>库存总览</a><a class="nav-item" href="#parts"><span>▦</span>零部件</a><a class="nav-item" href="#activity"><span>↗</span>变更记录</a></nav>
+      <nav class="nav"><a class="nav-item active" href="#overview"><span>⌂</span>总览</a><a class="nav-item" href="#inventory"><span>▦</span>库存</a><a class="nav-item" href="#jobs"><span>↕</span>作业</a><a class="nav-item" href="#alerts"><span>!</span>预警 <b class="nav-badge hidden" id="alert-badge">0</b></a><a class="nav-item" href="#reports"><span>▥</span>报表</a><a class="nav-item" href="#settings"><span>⚙</span>设置</a></nav>
       <div class="sidebar-footer"><div class="sync-dot"></div><div><b>已连接</b><small id="connection-label">本地服务正常</small></div></div>
     </aside>
     <main class="main">
@@ -23,7 +23,7 @@
           <button class="button button-ghost" id="external-button" title="读取公司本地数据库并对比差异">⇄ 外部库对比</button>
           <button class="button button-ghost" id="about-button" title="关于本软件">关于</button>
           <button class="button button-ghost" id="auth-button" title="管理员口令">🔒 解锁管理</button>
-          <button class="button button-dark" id="refresh-button">↻ 刷新数据</button>
+          <span class="alert-pill hidden" id="top-alert-count">预警 0</span><button class="button button-dark" id="refresh-button">↻ 刷新数据</button>
         </div>
       </header>
 
@@ -86,7 +86,7 @@
           </div>
         </div>
         <div class="toolbar">
-          <label class="search"><span>⌕</span><input id="search-input" type="search" placeholder="搜索编码、名称、规格、供应商、库位"></label>
+          <label class="search"><span>⌕</span><input id="search-input" type="search" placeholder="搜索或扫码输入零件码 / LOC:库位码"></label>
           <select id="status-filter"><option value="">全部状态</option><option value="low">库存预警</option></select>
           <select id="warehouse-filter"><option value="">全部仓库</option></select>
         </div>
@@ -99,11 +99,37 @@
         </div>
       </section>
 
+      <section class="page-section" id="inventory">
+        <div class="section-title"><div><p class="eyebrow">库存明细</p><h2>库位与批次</h2></div><button class="button button-ghost" id="inventory-refresh">↻ 刷新库存</button></div>
+        <div class="page-grid"><article class="panel"><div class="panel-heading"><div><h2>库位树</h2><p>支持多级库位和库位码</p></div><button class="button button-primary" id="location-add">＋ 新增库位</button></div><div id="location-list" class="data-list"><div class="loading-state">正在加载库位…</div></div></article><article class="panel"><div class="panel-heading"><div><h2>库存单元</h2><p>按库位、批次、效期和状态查看</p></div></div><div id="stock-list" class="data-list"><div class="loading-state">正在加载库存…</div></div></article></div>
+      </section>
+
+      <section class="page-section" id="jobs">
+        <div class="section-title"><div><p class="eyebrow">仓储作业</p><h2>入库 · 出库 · 调拨 · 盘点</h2></div></div>
+        <div class="page-grid"><article class="panel job-card"><h2>调拨</h2><p class="muted">按源库位和批次扣减，目标库位必须存在。</p><form id="transfer-form" class="compact-form"><select name="part_id" id="transfer-part" required><option value="">选择零部件</option></select><select name="source_location" id="transfer-source" required><option value="">源库位</option></select><select name="target_location" id="transfer-target" required><option value="">目标库位</option></select><input name="batch" placeholder="批次（可选）"><input name="quantity" type="number" min="1" value="1" required><input name="ref_no" placeholder="调拨单号"><button class="button button-primary" type="submit">确认调拨</button><div class="form-error" id="transfer-error"></div></form></article><article class="panel"><div class="panel-heading"><div><h2>最近调拨</h2><p>调拨流水保留来源和目标</p></div></div><div id="transfer-list" class="data-list"><div class="empty-state">暂无调拨记录</div></div></article></div>
+        <article class="panel count-panel"><div class="panel-heading"><div><h2>盘点单</h2><p>新建盘点单后录入实盘数量，再过账生成 adjustment 流水</p></div><button class="button button-primary" id="count-create">新建盘点单</button></div><div id="count-list" class="data-list"><div class="empty-state">暂无盘点单</div></div></article>
+      </section>
+
+      <section class="page-section" id="alerts">
+        <div class="section-title"><div><p class="eyebrow">风险监控</p><h2>预警中心</h2></div><button class="button button-ghost" id="alerts-refresh">↻ 刷新预警</button></div>
+        <div class="alert-grid"><article class="panel"><div class="panel-heading"><div><h2>低库存</h2><p>可用量低于最低库存</p></div></div><div id="low-alert-list" class="data-list"><div class="loading-state">正在加载预警…</div></div></article><article class="panel"><div class="panel-heading"><div><h2>效期预警</h2><p>已过期或 30 天内到期</p></div></div><div id="expiry-alert-list" class="data-list"><div class="loading-state">正在加载预警…</div></div></article><article class="panel"><div class="panel-heading"><div><h2>关注清单</h2><p>重点关注的零部件</p></div></div><div id="watch-alert-list" class="data-list"><div class="empty-state">暂无关注零部件</div></div></article></div>
+      </section>
+
+      <section class="page-section" id="reports">
+        <div class="section-title"><div><p class="eyebrow">经营分析</p><h2>库存报表</h2></div><div class="report-tabs"><button class="button button-primary report-days" data-days="7">7 天</button><button class="button button-ghost report-days" data-days="30">30 天</button><button class="button button-ghost report-days" data-days="90">90 天</button></div></div>
+        <div id="report-content" class="report-content"><div class="loading-state">正在加载报表…</div></div>
+      </section>
+
+      <section class="page-section" id="settings">
+        <div class="section-title"><div><p class="eyebrow">系统设置</p><h2>数据与连接</h2></div></div>
+        <div class="page-grid"><article class="panel setting-card"><h2>数据安全</h2><p>保留 v4 的 CSV 导入导出、备份恢复、口令解锁和外部库只读对比。</p><div class="setting-actions"><button class="button button-ghost" id="settings-external">⇄ 外部库对比</button><button class="button button-ghost" id="settings-about">关于系统</button></div></article><article class="panel setting-card"><h2>扫码与标签</h2><p>输入零件编码或 LOC:库位编码定位库存，可在标签页打印 A4 多标签。</p><button class="button button-primary" id="print-labels">打印零件标签</button></article></div>
+      </section>
+
       <section class="panel activity-panel" id="activity">
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v4 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v5.0.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 
@@ -121,7 +147,9 @@
           <label>批次<input name="batch" placeholder="批次号"></label>
           <label>单位<input name="unit" value="件" placeholder="件 / 个 / 套"></label>
           <label>安全库存<input name="safe_stock" type="number" min="0" value="0"></label>
+          <label>最低库存<input name="min_stock" type="number" min="0" value="0"></label>
           <label>单价（元）<input name="unit_price" type="number" min="0" step="0.01" value="0"></label>
+          <label>平均成本<input name="avg_cost" type="number" min="0" step="0.0001" value="0"></label>
           <label>供应商<input name="supplier" placeholder="供应商名称"></label>
           <label>库位<input name="location" placeholder="例如 A-01-03"></label>
           <label class="wide">当前库存<input name="stock" id="stock-input" type="number" min="0" value="0"><small class="field-note" id="stock-hint">初始库存，可填 0</small></label>

@@ -12,13 +12,16 @@ const state = {
   movement: { partId: null, kind: 'inbound', version: null },
   adjustSnapshot: null,
   external: null,
+  locations: [],
+  alerts: null,
+  reportDays: 7,
 };
 const SYNC_INTERVAL_MS = 2000;
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
 const number = (value) => Number(value || 0).toLocaleString('zh-CN');
 const money = (value) => '¥' + Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入' };
+const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入', transfer: '库存调拨', reverse: '盘点冲销', inbound: '批量入库' };
 const KIND_LABELS = { inbound: '入库', outbound: '出库', loss: '损耗' };
 const REASONS = {
   inbound: ['采购入库', '退货入库', '其他'],
@@ -117,6 +120,58 @@ async function loadDashboard() {
   renderParts();
   renderAudit((data.audit.items || []).slice(0, 5));
   updateWarehouses(summary.warehouses);
+  await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]);
+}
+
+function renderLoadError(selector, message) {
+  const node = $(selector);
+  if (node) node.innerHTML = `<div class="load-error">加载失败：${esc(message)}<button class="button button-ghost" data-retry="${esc(selector)}">重试</button></div>`;
+}
+async function loadLocations() {
+  try {
+    const data = await api('/api/locations');
+    state.locations = data.items || [];
+    $('#location-list').innerHTML = state.locations.length ? state.locations.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · ${esc(item.location_type)}</small></div><code>LOC:${esc(item.code)}</code></div>`).join('') : '<div class="empty-state">暂无库位</div>';
+    const stock = await api('/api/stock');
+    $('#stock-list').innerHTML = stock.items?.length ? stock.items.map((item) => `<div class="data-row"><div><b>${esc(item.part_name)} <small>${esc(item.part_code)}</small></b><small>${esc(item.location_code)} · 批次 ${esc(item.batch || '—')} · ${esc(item.status)}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">暂无库存单元</div>';
+    const options = state.locations.map((item) => `<option value="${esc(item.code)}">${esc(item.name)}（${esc(item.code)}）</option>`).join('');
+    $('#transfer-source').innerHTML = '<option value="">源库位</option>' + options;
+    $('#transfer-target').innerHTML = '<option value="">目标库位</option>' + options;
+    $('#transfer-part').innerHTML = '<option value="">选择零部件</option>' + state.parts.map((part) => `<option value="${part.id}">${esc(part.code)} · ${esc(part.name)}</option>`).join('');
+  } catch (error) { renderLoadError('#location-list', error.message); renderLoadError('#stock-list', error.message); }
+}
+async function loadAlerts() {
+  try {
+    state.alerts = await api('/api/alerts');
+    const count = state.alerts.count || 0;
+    $('#alert-badge').textContent = count;
+    $('#alert-badge').classList.toggle('hidden', count === 0);
+    $('#top-alert-count').textContent = `预警 ${count}`;
+    $('#top-alert-count').classList.toggle('hidden', count === 0);
+    $('#low-alert-list').innerHTML = state.alerts.low_stock?.length ? state.alerts.low_stock.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 最低 ${number(item.min_stock)}</small></div><strong class="danger-text">缺 ${number(item.shortage)}</strong></div>`).join('') : '<div class="empty-state">暂无低库存预警</div>';
+    $('#expiry-alert-list').innerHTML = state.alerts.expiring?.length ? state.alerts.expiring.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · ${esc(item.location_code)} · ${esc(item.status)}</small></div><strong class="danger-text">${esc(item.expiry_date)}</strong></div>`).join('') : '<div class="empty-state">暂无效期预警</div>';
+    $('#watch-alert-list').innerHTML = state.alerts.watch_list?.length ? state.alerts.watch_list.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 可用 ${number(item.stock)}</small></div><button class="button button-ghost" data-unwatch="${item.id}">移除</button></div>`).join('') : '<div class="empty-state">暂无关注零部件</div>';
+  } catch (error) { renderLoadError('#low-alert-list', error.message); renderLoadError('#expiry-alert-list', error.message); }
+}
+async function loadTransfers() {
+  try {
+    const data = await api('/api/transfers');
+    $('#transfer-list').innerHTML = data.items?.length ? data.items.map((item) => `<div class="data-row"><div><b>${esc(item.code)} · ${esc(item.name)}</b><small>${esc(item.source_location_code || '')} → ${esc(item.target_location_code || '')} · 批次 ${esc(item.batch || '—')}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">暂无调拨记录</div>';
+  } catch (error) { renderLoadError('#transfer-list', error.message); }
+}
+async function loadCounts() {
+  try {
+    const data = await api('/api/counts');
+    $('#count-list').innerHTML = data.items?.length ? data.items.map((item) => `<div class="data-row"><div><b>${esc(item.ref_no)}</b><small>${esc(item.scope)} · ${esc(item.status)} · 快照版本 ${item.snapshot_version}</small></div><span>${item.status === 'draft' ? `<button class="button button-primary" data-count-post="${item.id}">录入并过账</button>` : item.status === 'posted' ? `<button class="button button-ghost" data-count-reverse="${item.id}">冲销</button>` : esc(item.posted_at || item.snapshot_at)}</span></div>`).join('') : '<div class="empty-state">暂无盘点单</div>';
+  } catch (error) { renderLoadError('#count-list', error.message); }
+}
+async function loadReports(days = 7) {
+  try {
+    state.reportDays = days;
+    const report = await api(`/api/reports?days=${days}`);
+    const top = report.outbound_top || [];
+    $('#report-content').innerHTML = `<div class="report-grid"><article class="panel"><h2>出库 Top</h2><div class="data-list">${top.length ? top.map((item, index) => `<div class="data-row"><div><b>${index + 1}. ${esc(item.name)}</b><small>${esc(item.code)}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">窗口内暂无出库</div>'}</div></article><article class="panel"><h2>呆滞清单</h2><div class="data-list">${report.slow_moving?.length ? report.slow_moving.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 库龄 ${esc(item.earliest_inbound_at || '未知')}</small></div><strong>${number(item.stock)}</strong></div>`).join('') : '<div class="empty-state">暂无呆滞库存</div>'}</div></article><article class="panel report-wide"><h2>每日出入库快照</h2><div class="snapshot-list">${(report.daily || []).map((item) => `<div><span>${esc(item.date.slice(5))}</span><i style="width:${Math.min(100, item.inbound * 4)}%"></i><b>入 ${number(item.inbound)} · 出 ${number(item.outbound)}</b></div>`).join('')}</div></article></div>`;
+  } catch (error) { renderLoadError('#report-content', error.message); }
 }
 
 async function pollForChanges() {
@@ -164,26 +219,27 @@ function filteredParts() {
   const warehouse = $('#warehouse-filter').value;
   return state.parts.filter((part) => {
     const haystack = [part.code, part.name, part.spec, part.supplier, part.location, part.batch, part.note].join(' ').toLowerCase();
-    return (!search || haystack.includes(search)) && (!warehouse || part.warehouse === warehouse) && (!status || part.stock <= part.safe_stock);
+    return (!search || haystack.includes(search)) && (!warehouse || part.warehouse === warehouse) && (!status || part.stock < (part.min_stock ?? part.safe_stock));
   });
 }
 function renderParts() {
   const rows = filteredParts();
   $('#empty-state').classList.toggle('hidden', rows.length > 0);
   $('#parts-body').innerHTML = rows.map((part) => {
-    const low = part.stock <= part.safe_stock;
+    const low = part.stock < (part.min_stock ?? part.safe_stock);
     const supplier = part.supplier ? ` · 供应商 ${esc(part.supplier)}` : '';
     return `<tr>
       <td><div class="part-title">${esc(part.name)}</div><div class="part-code">${esc(part.code)} · ${esc(part.spec || '未填写规格')}${supplier}</div></td>
       <td>${esc(part.warehouse)}<div class="part-code">批次 ${esc(part.batch || '—')} · 库位 ${esc(part.location || '—')}</div></td>
       <td><span class="stock-number ${low ? 'low' : ''}">${number(part.stock)}</span> <small class="unit">${esc(part.unit || '件')}</small><div class="stock-sub">${low ? '需要补货' : '库存正常'}</div></td>
-      <td>${number(part.safe_stock)}</td>
-      <td>${money(part.unit_price)}</td>
+      <td>${number(part.min_stock ?? part.safe_stock)}</td>
+      <td>${money(part.avg_cost ?? part.unit_price)}</td>
       <td>${part.loss ? `<span class="badge low">${number(part.loss)} 件</span>` : '<span class="badge ok">无损耗</span>'}</td>
       <td>${esc(String(part.updated_at || '').replace('T', ' ').replace('Z', ''))}<div class="part-code">${esc(part.updated_by)}</div></td>
       <td><div class="row-actions">
         <button class="icon-button" title="登记入库 / 出库 / 损耗" data-movement="${part.id}">↕</button>
         <button class="icon-button" title="编辑资料" data-edit="${part.id}">✎</button>
+        <button class="icon-button" title="加入关注清单" data-watch="${part.id}">☆</button>
         <button class="icon-button icon-danger" title="删除" data-delete="${part.id}">🗑</button>
       </div></td>
     </tr>`;
@@ -247,7 +303,9 @@ function openModal(part = null) {
   form.batch.value = part?.batch || '';
   form.unit.value = part?.unit || '件';
   form.safe_stock.value = part?.safe_stock ?? 0;
+  form.min_stock.value = part?.min_stock ?? part?.safe_stock ?? 0;
   form.unit_price.value = part?.unit_price ?? 0;
+  form.avg_cost.value = part?.avg_cost ?? part?.unit_price ?? 0;
   form.supplier.value = part?.supplier || '';
   form.location.value = part?.location || '';
   form.note.value = part?.note || '';
@@ -268,7 +326,7 @@ async function submitPart(event) {
   const form = event.currentTarget;
   const data = Object.fromEntries(new FormData(form));
   const isEdit = Boolean(data.id);
-  ['safe_stock', 'unit_price', 'version'].forEach((key) => { if (data[key] !== '') data[key] = Number(data[key]); });
+  ['safe_stock', 'min_stock', 'unit_price', 'avg_cost', 'version'].forEach((key) => { if (data[key] !== '') data[key] = Number(data[key]); });
   try {
     let result;
     if (isEdit) {
@@ -283,6 +341,7 @@ async function submitPart(event) {
     closeModal($('#part-modal'));
     showToast(isEdit ? '零部件已更新' : `已创建「${result.name}」`);
     await loadDashboard();
+    await Promise.all([loadTransfers(), loadCounts()]);
   } catch (error) {
     $('#form-error').textContent = error.message;
   }
@@ -717,12 +776,22 @@ document.addEventListener('click', async (event) => {
   const copyButton = event.target.closest('[data-copy-url]');
   const kindButton = event.target.closest('#kind-buttons .kind-button');
   const closeButton = event.target.closest('[data-close-modal]');
+  const unwatch = event.target.closest('[data-unwatch]');
+  const watch = event.target.closest('[data-watch]');
+  const postCount = event.target.closest('[data-count-post]');
+  const reverseCount = event.target.closest('[data-count-reverse]');
+  const retry = event.target.closest('[data-retry]');
   if (edit) openModal(state.parts.find((part) => part.id === Number(edit.dataset.edit)));
   if (movement) openMovement(Number(movement.dataset.movement));
   if (remove) deletePart(Number(remove.dataset.delete));
   if (copyButton) copyText(copyButton.dataset.copyUrl);
   if (kindButton) selectKind(kindButton.dataset.kind);
   if (closeButton) closeModal(closeButton.closest('.modal'));
+  if (unwatch) { try { await api(`/api/watch-list/${unwatch.dataset.unwatch}`, { method: 'DELETE' }); await loadAlerts(); } catch (error) { showToast(error.message, true); } }
+  if (watch) { try { await api('/api/watch-list', { method: 'POST', body: JSON.stringify({ part_id: Number(watch.dataset.watch) }) }); showToast('已加入关注清单'); await loadAlerts(); } catch (error) { showToast(error.message, true); } }
+  if (postCount) { try { const sheet = await api(`/api/counts/${postCount.dataset.countPost}`); const lines = []; for (const line of sheet.lines || []) { const value = prompt(`${line.code} ${line.name}，账面 ${line.book_quantity}，请输入实盘数量`, line.book_quantity); if (value === null) return; lines.push({ line_id: line.id, counted_quantity: Number(value) }); } await api(`/api/counts/${sheet.id}/post`, { method: 'POST', body: JSON.stringify({ lines }) }); showToast('盘点单已过账'); await loadDashboard(); await loadCounts(); } catch (error) { showToast(error.message, true); } }
+  if (reverseCount && confirm('确定冲销这张盘点单吗？原盘点差异会生成反向流水。')) { try { await api(`/api/counts/${reverseCount.dataset.countReverse}/reverse`, { method: 'POST', body: '{}' }); showToast('盘点单已冲销'); await loadDashboard(); await loadCounts(); } catch (error) { showToast(error.message, true); } }
+  if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
 document.addEventListener('keydown', (event) => {
@@ -734,8 +803,17 @@ $('#onboarding-add').addEventListener('click', () => openModal());
 $('#part-form').addEventListener('submit', submitPart);
 $('#refresh-button').addEventListener('click', () => loadDashboard().then(() => showToast('数据已刷新')).catch((error) => showToast(error.message, true)));
 $('#search-input').addEventListener('input', renderParts);
+$('#search-input').addEventListener('keydown', async (event) => { if (event.key !== 'Enter') return; const code = $('#search-input').value.trim(); if (!code) return; try { const result = await api(`/api/scan?code=${encodeURIComponent(code)}`); if (result.type === 'part') { $('#search-input').value = result.part.code; renderParts(); showToast(`已定位 ${result.part.name}`); } else { showToast(`已定位库位 ${result.location.name}`); } } catch (error) { showToast(error.message, true); } });
 $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
+$('#inventory-refresh').addEventListener('click', loadLocations);
+$('#alerts-refresh').addEventListener('click', loadAlerts);
+document.querySelectorAll('.report-days').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('.report-days').forEach((item) => item.className = item === button ? 'button button-primary report-days' : 'button button-ghost report-days'); loadReports(Number(button.dataset.days)); }));
+$('#settings-external').addEventListener('click', openExternal);
+$('#settings-about').addEventListener('click', openAbout);
+$('#print-labels').addEventListener('click', () => { const labels = state.parts.map((part) => `<div class="print-label"><b>${esc(part.name)}</b><code>${esc(part.code)}</code><img src="/api/qr.svg?text=${encodeURIComponent(part.code)}"><small>${esc(part.location || '')}</small></div>`).join(''); const win = window.open('', '_blank'); if (!win) return; win.document.write(`<title>零件标签</title><style>body{font-family:Arial;display:grid;grid-template-columns:repeat(3,1fr);gap:10mm}.print-label{height:42mm;border:1px solid #ddd;padding:5mm;display:grid;grid-template-columns:1fr 25mm;gap:2mm;align-items:center}.print-label img{width:25mm;height:25mm;grid-row:1/4;grid-column:2}.print-label code{font-size:12px}</style>${labels}`); win.document.close(); win.focus(); win.print(); });
+$('#transfer-form').addEventListener('submit', async (event) => { event.preventDefault(); const form = event.currentTarget; const data = Object.fromEntries(new FormData(form)); data.part_id = Number(data.part_id); data.quantity = Number(data.quantity); try { await api('/api/transfers', { method: 'POST', body: JSON.stringify(data) }); form.reset(); showToast('调拨已过账'); await loadDashboard(); await loadTransfers(); } catch (error) { $('#transfer-error').textContent = error.message; } });
+$('#count-create').addEventListener('click', async () => { const ref = prompt('盘点单号（可留空自动生成）', ''); if (ref === null) return; try { await api('/api/counts', { method: 'POST', body: JSON.stringify({ ref_no: ref }) }); showToast('盘点单已创建'); await loadCounts(); } catch (error) { showToast(error.message, true); } });
 $('#auth-form').addEventListener('submit', submitAuth);
 $('#auth-button').addEventListener('click', handleAuthButton);
 $('#help-button').addEventListener('click', () => $('#help-modal').classList.remove('hidden'));
@@ -799,6 +877,7 @@ document.addEventListener('click', (event) => {
     state.about = await api('/api/about');
     renderAccess();
     await loadDashboard();
+    await Promise.all([loadTransfers(), loadCounts()]);
   } catch (error) {
     $('#connection-label').textContent = '服务未连接';
     $('#footer-status').textContent = error.message;
