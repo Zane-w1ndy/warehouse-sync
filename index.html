@@ -15,25 +15,240 @@
       <div class="sidebar-footer"><div class="sync-dot"></div><div><b>已连接</b><small id="connection-label">本地服务正常</small></div></div>
     </aside>
     <main class="main">
-      <header class="topbar"><div><p class="eyebrow">仓库运营 / 今日</p><h1>库存总览</h1></div><div class="top-actions"><span class="version-pill" id="version-label">v0</span><button class="button button-dark" id="refresh-button">↻ 刷新数据</button></div></header>
+      <header class="topbar">
+        <div><p class="eyebrow">仓库运营 / 今日</p><h1>库存总览</h1></div>
+        <div class="top-actions">
+          <span class="version-pill" id="version-label">v0</span>
+          <button class="button button-ghost" id="help-button" title="使用说明">？怎么用</button>
+          <button class="button button-ghost" id="about-button" title="关于本软件">关于</button>
+          <button class="button button-ghost" id="auth-button" title="管理员口令">🔒 解锁管理</button>
+          <button class="button button-dark" id="refresh-button">↻ 刷新数据</button>
+        </div>
+      </header>
+
       <section class="dashboard" id="overview">
-        <div class="stat-grid">
+        <div class="stat-grid stat-grid-5">
           <article class="stat-card"><div class="stat-icon blue">▦</div><div><span>零部件种类</span><strong id="part-count">—</strong><small>已登记品类</small></div></article>
           <article class="stat-card"><div class="stat-icon purple">#</div><div><span>当前库存</span><strong id="total-stock">—</strong><small>所有仓库合计</small></div></article>
           <article class="stat-card"><div class="stat-icon orange">!</div><div><span>库存预警</span><strong id="low-count">—</strong><small>低于安全库存</small></div></article>
           <article class="stat-card"><div class="stat-icon red">↘</div><div><span>累计损耗</span><strong id="total-loss">—</strong><small>登记损耗件数</small></div></article>
+          <article class="stat-card"><div class="stat-icon green">¥</div><div><span>库存总金额</span><strong id="total-value">—</strong><small>库存 × 单价</small></div></article>
         </div>
+
+        <article class="panel access-panel">
+          <div class="panel-heading"><div><h2>手机访问</h2><p>手机连接同一个 Wi-Fi，扫码或输入下面的地址即可同步</p></div><span class="mini-label">局域网</span></div>
+          <div class="access-body">
+            <img id="qr-img" class="qr-img" alt="手机访问二维码" width="132" height="132">
+            <div class="access-info">
+              <div class="access-url" id="access-url">读取中…</div>
+              <div class="access-actions">
+                <button class="button button-primary" id="copy-url">复制地址</button>
+                <button class="button button-ghost" id="toggle-all-urls">查看全部地址</button>
+              </div>
+              <div class="access-all hidden" id="access-all"></div>
+              <p class="hint">手机打不开时：确认手机和电脑在同一个 Wi-Fi，并在 Windows 防火墙提示时点击“允许访问”。</p>
+            </div>
+          </div>
+        </article>
+
         <div class="content-grid">
           <article class="panel chart-panel"><div class="panel-heading"><div><h2>仓库库存分布</h2><p>按仓库查看当前库存量</p></div><span class="mini-label">实时</span></div><div id="warehouse-chart" class="bar-chart"></div></article>
           <article class="panel"><div class="panel-heading"><div><h2>损耗原因</h2><p>累计损耗构成</p></div></div><div id="loss-list" class="loss-list"></div></article>
         </div>
       </section>
-      <section class="panel parts-panel" id="parts"><div class="panel-heading parts-heading"><div><h2>零部件库存</h2><p>支持手机与电脑同时访问，保存时进行版本校验</p></div><button class="button button-primary" id="add-button">＋ 新增零部件</button></div><div class="toolbar"><label class="search"><span>⌕</span><input id="search-input" type="search" placeholder="搜索编码、名称或规格"></label><select id="status-filter"><option value="">全部状态</option><option value="low">库存预警</option></select><select id="warehouse-filter"><option value="">全部仓库</option></select></div><div class="table-wrap"><table><thead><tr><th>零部件</th><th>仓库 / 批次</th><th>库存</th><th>安全库存</th><th>损耗</th><th>最近更新</th><th></th></tr></thead><tbody id="parts-body"></tbody></table><div id="empty-state" class="empty-state hidden">没有符合条件的零部件</div></div></section>
-      <section class="panel activity-panel" id="activity"><div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div><div id="activity-list" class="activity-list"></div></section>
-      <footer>Warehouse Sync · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+
+      <section class="panel onboarding hidden" id="onboarding">
+        <div class="panel-heading"><div><h2>三步开始使用</h2><p>现在还没有任何零部件，跟着下面三步做就行</p></div></div>
+        <div class="step-grid">
+          <div class="step-card"><b>①</b><strong>登记零部件</strong><p>点击右上角「＋ 新增零部件」，填写编码、名称、数量和单位。</p></div>
+          <div class="step-card"><b>②</b><strong>记录出入库 / 损耗</strong><p>在表格对应行点「↕」，选「入库 / 出库 / 损耗」，填数量后提交。</p></div>
+          <div class="step-card"><b>③</b><strong>手机一起用</strong><p>手机连同一个 Wi-Fi，扫上方二维码或用手机浏览器打开地址，改动会自动同步。</p></div>
+        </div>
+        <div class="modal-actions onboarding-actions">
+          <button class="button button-ghost" id="demo-button">载入示例数据（先体验）</button>
+          <button class="button button-primary" id="onboarding-add">＋ 新增第一个零部件</button>
+        </div>
+      </section>
+
+      <section class="panel parts-panel" id="parts">
+        <div class="panel-heading parts-heading">
+          <div><h2>零部件库存</h2><p>支持手机与电脑同时访问；库存只能通过 入库 / 出库 / 损耗 / 盘点调整 变更</p></div>
+          <div class="heading-actions">
+            <button class="button button-ghost" id="export-parts" title="导出零部件清单 CSV（Excel 可直接打开）">导出清单</button>
+            <button class="button button-ghost" id="export-movements" title="导出出入库流水 CSV">导出流水</button>
+            <button class="button button-ghost" id="import-parts" title="从 CSV 批量导入">导入 CSV</button>
+            <button class="button button-ghost" id="backup-db" title="下载数据库备份文件">备份</button>
+            <button class="button button-ghost" id="restore-btn" title="从备份文件恢复数据库">恢复</button>
+            <button class="button button-primary" id="add-button">＋ 新增零部件</button>
+            <input class="hidden" id="import-file" type="file" accept=".csv,text/csv">
+            <input class="hidden" id="restore-file" type="file" accept=".db,.sqlite,.sqlite3,application/octet-stream">
+          </div>
+        </div>
+        <div class="toolbar">
+          <label class="search"><span>⌕</span><input id="search-input" type="search" placeholder="搜索编码、名称、规格、供应商、库位"></label>
+          <select id="status-filter"><option value="">全部状态</option><option value="low">库存预警</option></select>
+          <select id="warehouse-filter"><option value="">全部仓库</option></select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>零部件</th><th>仓库 / 批次 / 库位</th><th>库存</th><th>安全库存</th><th>单价</th><th>损耗</th><th>最近更新</th><th></th></tr></thead>
+            <tbody id="parts-body"></tbody>
+          </table>
+          <div id="empty-state" class="empty-state hidden">没有符合条件的零部件</div>
+        </div>
+      </section>
+
+      <section class="panel activity-panel" id="activity">
+        <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
+        <div id="activity-list" class="activity-list"></div>
+      </section>
+      <footer>Warehouse Sync v3 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
-  <div class="modal hidden" id="part-modal"><div class="modal-card"><div class="modal-header"><div><p class="eyebrow">库存资料</p><h2 id="modal-title">新增零部件</h2></div><button class="icon-button" data-close-modal>×</button></div><form id="part-form"><input type="hidden" name="id"><input type="hidden" name="version"><div class="form-grid"><label>零部件编码<input name="code" required placeholder="例如 BRG-6204"></label><label>名称<input name="name" required placeholder="例如 深沟球轴承"></label><label>规格<input name="spec" placeholder="规格或型号"></label><label>仓库<input name="warehouse" value="主仓"></label><label>批次<input name="batch" placeholder="批次号"></label><label>安全库存<input name="safe_stock" type="number" min="0" value="0"></label><label class="wide">当前库存<input name="stock" type="number" min="0" value="0"></label></div><div class="form-error" id="form-error"></div><div class="modal-actions"><button type="button" class="button button-ghost" data-close-modal>取消</button><button class="button button-primary" type="submit">保存资料</button></div></form></div></div>
+
+  <!-- 新增 / 编辑零部件 -->
+  <div class="modal hidden" id="part-modal">
+    <div class="modal-card">
+      <div class="modal-header"><div><p class="eyebrow">库存资料</p><h2 id="modal-title">新增零部件</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <form id="part-form">
+        <input type="hidden" name="id"><input type="hidden" name="version">
+        <div class="form-grid">
+          <label>零部件编码<input name="code" required placeholder="例如 BRG-6204"></label>
+          <label>名称<input name="name" required placeholder="例如 深沟球轴承"></label>
+          <label>规格<input name="spec" placeholder="规格或型号"></label>
+          <label>仓库<input name="warehouse" value="主仓"></label>
+          <label>批次<input name="batch" placeholder="批次号"></label>
+          <label>单位<input name="unit" value="件" placeholder="件 / 个 / 套"></label>
+          <label>安全库存<input name="safe_stock" type="number" min="0" value="0"></label>
+          <label>单价（元）<input name="unit_price" type="number" min="0" step="0.01" value="0"></label>
+          <label>供应商<input name="supplier" placeholder="供应商名称"></label>
+          <label>库位<input name="location" placeholder="例如 A-01-03"></label>
+          <label class="wide">当前库存<input name="stock" id="stock-input" type="number" min="0" value="0"><small class="field-note" id="stock-hint">初始库存，可填 0</small></label>
+          <label class="wide">备注<input name="note" placeholder="可选，例如 易碎品 / 常用备件"></label>
+        </div>
+        <div class="form-error" id="form-error"></div>
+        <div class="modal-actions">
+          <button type="button" class="button button-ghost hidden" id="adjust-link">盘点调整…</button>
+          <span class="spacer"></span>
+          <button type="button" class="button button-ghost" data-close-modal>取消</button>
+          <button class="button button-primary" type="submit">保存资料</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 入库 / 出库 / 损耗 -->
+  <div class="modal hidden" id="movement-modal">
+    <div class="modal-card modal-narrow">
+      <div class="modal-header"><div><p class="eyebrow">库存变更</p><h2 id="movement-title">登记变更</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <p class="muted" id="movement-part"></p>
+      <div class="kind-buttons" id="kind-buttons">
+        <button type="button" class="kind-button active" data-kind="inbound">＋<span>入库</span></button>
+        <button type="button" class="kind-button" data-kind="outbound">－<span>出库</span></button>
+        <button type="button" class="kind-button" data-kind="loss">✕<span>损耗</span></button>
+      </div>
+      <label class="block-label">数量
+        <div class="stepper">
+          <button type="button" id="qty-minus" aria-label="减少">−</button>
+          <input id="movement-quantity" type="number" min="1" step="1" value="1" inputmode="numeric">
+          <button type="button" id="qty-plus" aria-label="增加">＋</button>
+        </div>
+      </label>
+      <label class="block-label">原因<select id="movement-reason"></select></label>
+      <label class="block-label">备注（可选）<input id="movement-note" placeholder="例如 供应商送货单号"></label>
+      <div class="form-error" id="movement-error"></div>
+      <div class="modal-actions">
+        <button type="button" class="button button-ghost" data-close-modal>取消</button>
+        <button type="button" class="button button-primary" id="movement-submit">确认提交</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 盘点调整 -->
+  <div class="modal hidden" id="adjust-modal">
+    <div class="modal-card modal-narrow">
+      <div class="modal-header"><div><p class="eyebrow">只修正库存差额</p><h2>盘点调整</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <p class="muted" id="adjust-part"></p>
+      <label class="block-label">盘点后的实际库存<input id="adjust-stock" type="number" min="0" step="1" inputmode="numeric"></label>
+      <label class="block-label">调整原因<input id="adjust-reason" placeholder="例如：月度盘点 / 录入错误更正"></label>
+      <p class="hint">盘点调整会自动生成一笔入库或出库流水，并写入审计记录。</p>
+      <div class="form-error" id="adjust-error"></div>
+      <div class="modal-actions">
+        <button type="button" class="button button-ghost" data-close-modal>取消</button>
+        <button type="button" class="button button-primary" id="adjust-submit">确认调整</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 审计日志 -->
+  <div class="modal hidden" id="audit-modal">
+    <div class="modal-card modal-wide">
+      <div class="modal-header"><div><p class="eyebrow">审计日志</p><h2>完整变更记录</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <div class="audit-toolbar">
+        <select id="audit-filter">
+          <option value="">全部类型</option>
+          <option value="create">新增零部件</option>
+          <option value="update">更新零部件</option>
+          <option value="delete">删除零部件</option>
+          <option value="movement">出入库 / 损耗</option>
+          <option value="adjust">盘点调整</option>
+          <option value="import">导入</option>
+          <option value="restore">恢复备份</option>
+        </select>
+        <span class="muted" id="audit-count"></span>
+      </div>
+      <div id="audit-list" class="audit-list"></div>
+      <div class="modal-actions">
+        <button type="button" class="button button-ghost" data-close-modal>关闭</button>
+        <button type="button" class="button button-primary" id="audit-more">加载更多</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 口令解锁 -->
+  <div class="modal hidden" id="auth-modal">
+    <div class="modal-card modal-narrow">
+      <div class="modal-header"><div><p class="eyebrow">管理员验证</p><h2>输入管理员口令</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <p class="muted">口令只在解锁时提交给本机服务，之后使用签名令牌，不会每次请求都带明文口令。</p>
+      <form id="auth-form">
+        <label class="block-label">管理员口令<input id="auth-password" type="password" autocomplete="current-password" required></label>
+        <div class="form-error" id="auth-error"></div>
+        <div class="modal-actions">
+          <button type="button" class="button button-ghost" data-close-modal>取消</button>
+          <button class="button button-primary" type="submit">解锁</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 使用说明 -->
+  <div class="modal hidden" id="help-modal">
+    <div class="modal-card">
+      <div class="modal-header"><div><p class="eyebrow">新手帮助</p><h2>怎么用这套库存系统</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <ol class="help-list">
+        <li><b>登记零部件：</b>点「＋ 新增零部件」，填编码、名称、单位、单价、安全库存等。编码不能重复。</li>
+        <li><b>入库：</b>货到了，点表格该行「↕」→ 点大按钮「入库」→ 填数量 → 选原因 → 提交。</li>
+        <li><b>出库：</b>货被领走或卖出，点「↕」→「出库」→ 填数量 → 提交。库存不够时会提示。</li>
+        <li><b>损耗：</b>损坏、丢失、过期，点「↕」→「损耗」→ 填数量 → 选原因 → 提交。</li>
+        <li><b>改资料：</b>点「✎」可改名称、规格、单价等；<u>库存不能在编辑资料里直接改</u>。盘点对不上时，点编辑里的「盘点调整…」。</li>
+        <li><b>删除：</b>点「🗑」删除（会二次确认，并留下审计记录）。</li>
+        <li><b>手机一起用：</b>手机连同一 Wi-Fi，扫「手机访问」里的二维码，或输入上面的地址；任何一端修改，另一端 2 秒内自动刷新。</li>
+        <li><b>备份：</b>点「备份」下载数据库文件，换电脑时点「恢复」；表格可用「导出清单 / 导入 CSV」在 Excel 里编辑。</li>
+        <li><b>管理员口令：</b>启动时加 <code>--password 你的口令</code> 后，修改数据前需要点右上角「解锁管理」；未设置口令时同局域网内任何人都能改。</li>
+      </ol>
+      <div class="modal-actions"><button type="button" class="button button-primary" data-close-modal>我知道了</button></div>
+    </div>
+  </div>
+
+  <!-- 关于 -->
+  <div class="modal hidden" id="about-modal">
+    <div class="modal-card">
+      <div class="modal-header"><div><p class="eyebrow">软件信息</p><h2>关于 · 仓库同步系统</h2></div><button class="icon-button" data-close-modal>×</button></div>
+      <div id="about-content" class="about-grid"></div>
+      <div class="modal-actions"><button type="button" class="button button-primary" data-close-modal>关闭</button></div>
+    </div>
+  </div>
+
   <div class="toast hidden" id="toast"></div>
   <script src="/app.js"></script>
 </body>
