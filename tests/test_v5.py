@@ -117,12 +117,34 @@ class V5StoreTests(unittest.TestCase):
         p2 = self.store.create_part({"code": "P-2", "name": "二号件", "stock": 0})
         result = self.store.receive_batch({"lines": [{"part_id": p1["id"], "quantity": 2, "unit_cost": 10}, {"part_id": p2["id"], "quantity": 1, "unit_cost": 20}], "freight": 3, "freight_allocation": "amount"})
         self.assertEqual(round(sum(item["amount"] for item in result["movements"]), 2), 43.0)
+        # 逐行分摊精确值（按金额 20:20 权重各 1.5 元）与运费总额守恒
+        self.assertEqual([item["line_freight"] for item in result["movements"]], [1.5, 1.5])
+        self.assertEqual(round(sum(item["line_freight"] for item in result["movements"]), 6), 3.0)
+
+    def test_freight_small_amount_on_large_quantity_conserved(self):
+        # 1000 件分摊 0.01 元：不能因单价四舍五入把运费全部舍掉
+        p1 = self.make_part(code="P-1000", stock=0)
+        result = self.store.receive_batch({"lines": [{"part_id": p1["id"], "quantity": 1000, "unit_cost": 10}], "freight": 0.01, "freight_allocation": "quantity"})
+        self.assertEqual(result["movements"][0]["line_freight"], 0.01)
+        self.assertAlmostEqual(result["movements"][0]["amount"], 10000.01, places=6)
+        self.assertAlmostEqual(result["movements"][0]["unit_cost"], 10.00001, places=6)
+        two = self.store.create_part({"code": "P-2F", "name": "二号", "stock": 0})
+        multi = self.store.receive_batch({"lines": [
+            {"part_id": p1["id"], "quantity": 1000, "unit_cost": 10},
+            {"part_id": two["id"], "quantity": 3, "unit_cost": 1},
+        ], "freight": 0.01, "freight_allocation": "quantity"})
+        self.assertAlmostEqual(sum(m["line_freight"] for m in multi["movements"]), 0.01, places=6)
 
     def test_freight_quantity_allocation_uses_last_line_remainder(self):
         p1 = self.make_part(code="P-1", stock=0)
         p2 = self.store.create_part({"code": "P-2", "name": "二号件", "stock": 0})
         result = self.store.receive_batch({"lines": [{"part_id": p1["id"], "quantity": 2, "unit_cost": 10}, {"part_id": p2["id"], "quantity": 1, "unit_cost": 20}], "freight": 1, "freight_allocation": "quantity"})
         self.assertEqual(round(sum(item["amount"] for item in result["movements"]), 2), 41.0)
+        # 数量权重 2:1 → 2/3 与 1/3（6 位小数），最后一行承接尾差，逐行之和严格等于 1
+        shares = [item["line_freight"] for item in result["movements"]]
+        self.assertEqual(shares[0], round(2 / 3, 6))
+        self.assertEqual(shares[1], round(1 - shares[0], 6))
+        self.assertEqual(round(sum(shares), 6), 1.0)
 
     def test_outbound_uses_current_average_cost(self):
         part = self.make_part(stock=10, unit_price=2)

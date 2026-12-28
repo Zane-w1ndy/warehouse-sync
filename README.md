@@ -1,6 +1,19 @@
-# 仓库同步系统 · Warehouse Sync v5.0.0
+# 仓库同步系统 · Warehouse Sync v5.1.0（开发版）
 
 > 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗、调拨或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
+
+## v5.1.0 进度与 Plus 复审修复（当前工作区，尚未提交）
+
+- **Plus P0/P1 修复已闭环**：
+  - 调拨按实际扣减的 `stock_items` 明细逐行原样转入，保留批次、序列号、效期、成本与状态；前端调拨可选具体库存明细并携带序列号/效期。
+  - `stock_items` 唯一键纳入 `status`（含旧库建新表安全迁移，幂等且保留数据），普通入库绝不覆盖隔离行；隔离放行走单独接口 `POST /api/stock/release` 并写审计。
+  - 过期状态刷新、`parts.stock` 合计与版本更新在同一事务内完成；启动对账不一致时自动修复并记 `reconcile` 审计日志，不再抛异常阻断启动。
+  - 盘点明细按完整维度（零件+库位+批次+序列号+效期+状态）建行，去掉 `INSERT OR IGNORE`，重复维度显式报错；账面数量与 `part_version` 快照由服务端生成，过账版本不一致返回 `409`。
+  - 运费按 6 位小数分摊并单独持久化 `line_freight`、`line_cost`（行落库成本金额），校验各行运费之和等于总运费，均价与出库成本由精确行金额计算。
+  - 合法 `avg_cost=0` 不再回退参考单价（仅初始化 `NULL`）；显式传无效/停用库位返回 `400` 且不跨库位扣货；周转天数按各零件窗口出库分别计算（无出库标为「无周转/呆滞」）；库龄只统计 `quantity>0` 明细，清零后再入库重置首次入库时间。
+- **v5.1 已完成并测试通过的功能**：库位父子树与路径/子树筛选（后端与接口）、Code128 一维码 + 二维码标签页 `/labels`（预设尺寸、批量队列、浏览器打印）、盘点范围（库位子树/批次）与盘盈盘亏调整单生成/冲销、零件 JSON 自定义属性模板与 CSV 导入导出校验、借出/归还单与逾期预警、补货建议、周转率与库龄分布接口 `/api/analytics`。
+- **补货建议公式**：`建议采购量 = max(0, minimum_stock + ceil(近N天出库总量 / N × 覆盖天数) − 当前可用库存)`。
+- **v5.1 尚未完成项（如实说明）**：主 SPA（`index.html`/`app.js`）尚未接入库位树展开/收起交互、自定义属性模板配置页、借出/归还操作面板及周转/库龄看板卡片（对应后端 API 已可用）；条码标签请直接访问独立页 `http://127.0.0.1:8765/labels`。本轮未重打包 EXE 与发布 zip（发布包内仍为 v5.0.0 构建产物）。
 
 ## v5.0.0 新增能力
 
@@ -107,9 +120,11 @@ python server.py --host 0.0.0.0 --port 8765 --db .\warehouse.db --password 你�
 ## 六、开发者：测试与 API
 
 ```powershell
-python -m py_compile .\server.py .\external_db.py .\tests\test_app.py .\tests\test_external.py
-python -m unittest discover -s tests -v
+python -X utf8 -m py_compile .\server.py .\external_db.py .\tests\test_app.py .\tests\test_external.py .\tests\test_v5.py .\tests\test_v51.py .\tests\test_v5_plus_fixes.py
+python -X utf8 -m unittest discover -s tests
 ```
+
+当前工作区实测：`Ran 67 tests` → `OK`（含全部 HTTP 测试，本机 loopback 可正常绑定 `127.0.0.1` 随机端口，无 skip）。
 
 主要 API：
 
@@ -121,9 +136,16 @@ python -m unittest discover -s tests -v
 - `POST /api/parts/{id}/movements` 登记入库 / 出库 / 损耗（支持 `request_id` 幂等）
 - `POST /api/parts/{id}/adjust` 盘点调整
 - `GET /api/locations`、`POST /api/locations` 库位树
-- `GET /api/stock` 库存单元分布
-- `POST /api/transfers`、`GET /api/transfers` 调拨与最近记录
-- `POST /api/inbound/batch` 批量入库和运费分摊
+- `GET /api/stock` 库存单元分布（支持 `location` 与 `include_children` 子树筛选）
+- `POST /api/stock/release` 隔离库存放行 / `quarantine` 与 `available` 状态转换（单独接口，写审计）
+- `POST /api/transfers`、`GET /api/transfers` 调拨（支持 `stock_item_id`/`stock_item_ids` 指定明细，原样保留批次/序列号/效期/成本/状态）
+- `POST /api/inbound/batch` 批量入库和运费分摊（返回 `line_freight`、`line_cost` 精确行运费/行成本）
+- `GET /api/locations/tree`、`PUT /api/locations/{id}` 库位树节点与重命名/移动
+- 标签与条码：`/labels` 打印页、`GET /api/label-presets`、`GET /api/barcode.svg?text=...`、`POST /api/labels/render`
+- 自定义属性：`GET/PUT /api/attr-template`（或 `POST /api/attr-template`），零件字段 `custom_fields` 与 CSV 属性列
+- 借出归还：`POST /api/loans`、`POST /api/loans/{id}/return`、`GET /api/loans`（`status`/`overdue=1`）
+- 盘点差异与调整单：`GET /api/counts/{id}/variance`、`POST /api/counts/{id}/adjust`、`GET /api/adjustments`、`POST /api/adjustments/{id}/reverse`
+- 看板与补货：`GET /api/analytics?days=30`（周转率与库龄分布）、`GET /api/replenishment?days=30&cover_days=30`
 - `GET /api/counts`、`POST /api/counts`、`GET /api/counts/{id}`、`POST /api/counts/{id}/post`、`POST /api/counts/{id}/reverse` 盘点单
 - `GET /api/alerts`、`POST /api/watch-list`、`DELETE /api/watch-list/{part_id}` 预警与关注清单
 - `GET /api/scan?code=...` 扫码解析

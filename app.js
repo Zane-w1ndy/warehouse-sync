@@ -21,7 +21,7 @@ const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
 const number = (value) => Number(value || 0).toLocaleString('zh-CN');
 const money = (value) => '¥' + Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入', transfer: '库存调拨', reverse: '盘点冲销', inbound: '批量入库' };
+const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入', transfer: '库存调拨', reverse: '盘点冲销', inbound: '批量入库', loan: '借出登记', return: '归还登记', adjustment: '盘点调整单', template: '属性模板', expire: '效期状态刷新', reconcile: '库存对账修复', release: '隔离放行/状态转换' };
 const KIND_LABELS = { inbound: '入库', outbound: '出库', loss: '损耗' };
 const REASONS = {
   inbound: ['采购入库', '退货入库', '其他'],
@@ -156,7 +156,7 @@ async function loadAlerts() {
 async function loadTransfers() {
   try {
     const data = await api('/api/transfers');
-    $('#transfer-list').innerHTML = data.items?.length ? data.items.map((item) => `<div class="data-row"><div><b>${esc(item.code)} · ${esc(item.name)}</b><small>${esc(item.source_location_code || '')} → ${esc(item.target_location_code || '')} · 批次 ${esc(item.batch || '—')}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">暂无调拨记录</div>';
+    $('#transfer-list').innerHTML = data.items?.length ? data.items.map((item) => `<div class="data-row"><div><b>${esc(item.code)} · ${esc(item.name)}</b><small>${esc(item.source_location_code || '')} → ${esc(item.target_location_code || '')} · 批次 ${esc(item.batch || '—')}${item.serial_no ? ` · 序列 ${esc(item.serial_no)}` : ''}${item.expiry_date ? ` · 效期 ${esc(item.expiry_date)}` : ''}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">暂无调拨记录</div>';
   } catch (error) { renderLoadError('#transfer-list', error.message); }
 }
 async function loadCounts() {
@@ -812,7 +812,31 @@ document.querySelectorAll('.report-days').forEach((button) => button.addEventLis
 $('#settings-external').addEventListener('click', openExternal);
 $('#settings-about').addEventListener('click', openAbout);
 $('#print-labels').addEventListener('click', () => { const labels = state.parts.map((part) => `<div class="print-label"><b>${esc(part.name)}</b><code>${esc(part.code)}</code><img src="/api/qr.svg?text=${encodeURIComponent(part.code)}"><small>${esc(part.location || '')}</small></div>`).join(''); const win = window.open('', '_blank'); if (!win) return; win.document.write(`<title>零件标签</title><style>body{font-family:Arial;display:grid;grid-template-columns:repeat(3,1fr);gap:10mm}.print-label{height:42mm;border:1px solid #ddd;padding:5mm;display:grid;grid-template-columns:1fr 25mm;gap:2mm;align-items:center}.print-label img{width:25mm;height:25mm;grid-row:1/4;grid-column:2}.print-label code{font-size:12px}</style>${labels}`); win.document.close(); win.focus(); win.print(); });
-$('#transfer-form').addEventListener('submit', async (event) => { event.preventDefault(); const form = event.currentTarget; const data = Object.fromEntries(new FormData(form)); data.part_id = Number(data.part_id); data.quantity = Number(data.quantity); try { await api('/api/transfers', { method: 'POST', body: JSON.stringify(data) }); form.reset(); showToast('调拨已过账'); await loadDashboard(); await loadTransfers(); } catch (error) { $('#transfer-error').textContent = error.message; } });
+async function loadTransferStockItems() {
+  const partId = $('#transfer-part').value;
+  const source = $('#transfer-source').value;
+  const select = $('#transfer-stock-item');
+  if (!partId || !source) { select.innerHTML = '<option value="">按批次/明细顺序扣减（原样保留维度）</option>'; return; }
+  try {
+    const data = await api(`/api/stock?part_id=${encodeURIComponent(partId)}&location=${encodeURIComponent(source)}&include_children=0`);
+    const rows = (data.items || []).filter((item) => item.location_code === source && item.status === 'available');
+    select.innerHTML = '<option value="">按批次/明细顺序扣减（原样保留维度）</option>' + rows.map((item) => `<option value="${item.id}">明细#${item.id} · 批次 ${esc(item.batch || '无')} · 序列 ${esc(item.serial_no || '无')} · 效期 ${esc(item.expiry_date || '长期')} · 在库 ${item.quantity}</option>`).join('');
+  } catch (error) { /* 明细列表加载失败时仍可按批次调拨 */ }
+}
+$('#transfer-part').addEventListener('change', loadTransferStockItems);
+$('#transfer-source').addEventListener('change', loadTransferStockItems);
+$('#transfer-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const data = Object.fromEntries(new FormData(form));
+  data.part_id = Number(data.part_id);
+  data.quantity = Number(data.quantity);
+  if (data.stock_item_id) data.stock_item_id = Number(data.stock_item_id); else delete data.stock_item_id;
+  if (!data.batch) delete data.batch;
+  if (!data.serial_no) delete data.serial_no;
+  if (!data.expiry_date) delete data.expiry_date;
+  try { await api('/api/transfers', { method: 'POST', body: JSON.stringify(data) }); form.reset(); loadTransferStockItems(); showToast('调拨已过账'); await loadDashboard(); await loadTransfers(); } catch (error) { $('#transfer-error').textContent = error.message; }
+});
 $('#count-create').addEventListener('click', async () => { const ref = prompt('盘点单号（可留空自动生成）', ''); if (ref === null) return; try { await api('/api/counts', { method: 'POST', body: JSON.stringify({ ref_no: ref }) }); showToast('盘点单已创建'); await loadCounts(); } catch (error) { showToast(error.message, true); } });
 $('#auth-form').addEventListener('submit', submitAuth);
 $('#auth-button').addEventListener('click', handleAuthButton);

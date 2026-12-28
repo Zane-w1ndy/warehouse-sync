@@ -1,5 +1,11 @@
 # 版本记录
 
+## v5.1.0（开发中，2026-12-28 工作区，未提交）
+
+- v5.1 功能（后端与接口已闭环）：库位父子树与子树筛选、Code128 + 二维码标签独立页 `/labels`、按库位范围/批次生成盘点单及盘盈盘亏调整单生成与冲销、JSON 自定义属性模板及 CSV 导入导出、借出/归还单与逾期预警、补货建议与 `/api/analytics` 周转率/库龄分布。主 SPA 的库位树展开、属性配置页、借还与看板卡片尚未接入；EXE 与发布 zip 未重建。
+- Plus 复审 10 项 P0/P1 全部修复：调拨按扣减明细原样转入（保留批次/序列号/效期/成本/状态）；`stock_items` 唯一键加入 `status` 并建新表迁移、隔离放行独立接口 `/api/stock/release`；过期刷新与合计/version/审计同事务、启动对账自动修复记审计不抛异常；盘点按完整维度建行去掉 `INSERT OR IGNORE`；盘点账面量服务端生成、按 `part_version` 快照校验冲突返回 409；运费分摊持久化 `line_freight`/`line_cost` 6 位小数并守恒；合法 0 均价不回退参考价；显式无效/停用库位返回 400；周转天数按零件出库计算；库龄仅统计在库 `quantity>0` 且清零重入重置 `received_at`。
+- 测试：`python -X utf8 -m unittest discover -s tests` 实测 67 个测试全部 `OK`（含 `tests/test_v51.py` 15 个与 `tests/test_v5_plus_fixes.py` 13 个，无 skip，HTTP 测试在本机 `127.0.0.1` 随机端口通过）。
+
 ## v5.0.0（2026-12-27）
 
 - 新增 `schema_version` 事务迁移。v4 数据库升级前自动生成同目录 `.bak-v5-时间戳`，旧 `parts.stock` 回填 `DEFAULT` 库位并按零件守恒校验，重复启动幂等，`database_epoch` 递增，失败时整体回滚。
