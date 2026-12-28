@@ -2,6 +2,7 @@ import json
 import sqlite3
 import threading
 import unittest
+from contextlib import closing
 from datetime import date, timedelta
 if __package__:
     from .http_fixture import http_connection
@@ -170,7 +171,7 @@ class R3FixesTests(unittest.TestCase):
         self.assertEqual([(r["batch"], r["quantity"], r["status"]) for r in b1_again], [("B1", 7, "expired"), ("B2", 7, "expired")])
 
     # 4 & 5. P1-5 / 迁移：真实旧版 v5.0 表结构迁移保留 stock_items.id，旧草稿作废版本绑定并按真实库存重算账面
-    def test_r3_4_real_legacy_v5_schema_migration_preserves_ids_and_invalidates_draft(self):
+    def _create_legacy_v5(self):
         path = Path(self.temp.name) / "real-v5.db"
         conn = sqlite3.connect(path)
         try:
@@ -240,8 +241,12 @@ class R3FixesTests(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
+        return path
 
+    def test_r3_4_real_legacy_v5_schema_migration_preserves_ids_and_invalidates_draft(self):
+        path = self._create_legacy_v5()
         store = WarehouseStore(path, seed=False)
+        self._assert_movement_keys(store)
         stock_rows = self._query_rows(path, "SELECT id,batch,quantity FROM stock_items ORDER BY id")
         self.assertEqual([(r["id"], r["batch"], r["quantity"]) for r in stock_rows], [(101, "B1", 10), (250, "B2", 5)])
         sheet = store.get_count_sheet(11)
@@ -266,7 +271,148 @@ class R3FixesTests(unittest.TestCase):
         self.assertIsNotNone(added)
         new_row = [r for r in self._query_rows(path, "SELECT id FROM stock_items WHERE batch='B3'")][0]
         self.assertGreater(new_row["id"], 250)
-        WarehouseStore(path, seed=False)  # 二次启动幂等，id 不重排
+        reopened = WarehouseStore(path, seed=False)  # 二次启动幂等，id 不重排
+        self._assert_movement_inbound(reopened, 1)
+
+    def _assert_movement_keys(self, store):
+        with store.connect() as conn:
+            ddl = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='movement_items'").fetchone()[0]
+            self.assertNotIn("movements_v50", ddl.lower())
+            keys = conn.execute("PRAGMA foreign_key_list(movement_items)")
+            self.assertEqual([(r["table"], r["to"]) for r in keys if r["from"] == "movement_id"],
+                             [("movements", "id")])
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def _assert_movement_inbound(self, store, part_id):
+        result = store.add_movement(part_id, {"kind": "inbound", "quantity": 1, "batch": "AFTER"})
+        movement_id = result["movement"]["id"]
+        with store.connect() as conn:
+            rows = conn.execute("""SELECT m.id, m.part_id, m.kind, m.quantity, i.movement_id, i.direction, i.quantity
+                                   FROM movements m JOIN movement_items i ON i.movement_id=m.id
+                                   WHERE m.id=? AND i.batch='AFTER'""", (movement_id,))
+            self.assertEqual([tuple(r) for r in rows], [(movement_id, part_id, "inbound", 1, movement_id, "in", 1)])
+        self._assert_movement_keys(store)
+
+    def test_movement_items_migration_preserves_history(self):
+        path = self._create_legacy_v5()
+        with closing(sqlite3.connect(path)) as conn, conn:
+            # 模拟已创建新明细表，但父表仍是 v5.0 的库。历史 ID 不连续，一笔流水可对应多行。
+            WarehouseStore._create_v5_schema(conn)
+            conn.executescript("""
+                INSERT INTO movements(id,part_id,kind,quantity,operator,version,created_at,batch,unit_cost,amount)
+                    VALUES(17,1,'inbound',10,'old',6,'2026-12-01','B1',10,100),
+                          (91,1,'inbound',5,'old',7,'2026-12-02','B2',10,50);
+                INSERT INTO movement_items(id,movement_id,direction,stock_item_id,location_id,batch,quantity,unit_cost)
+                    VALUES(42,17,'in',101,1,'B1',4,10), (75,17,'in',101,1,'B1',6,10),
+                          (108,91,'in',250,1,'B2',5,10);
+                CREATE INDEX idx_history_batch ON movements(batch);
+                UPDATE sqlite_sequence SET seq=150 WHERE name='movements';
+            """)
+        movements = self._query_rows(path, "SELECT * FROM movements ORDER BY id")
+        items = self._query_rows(path, "SELECT * FROM movement_items ORDER BY id")
+        self.assertEqual([(r["id"], r["quantity"]) for r in movements], [(17, 10), (91, 5)])
+        self.assertEqual([(r["id"], r["movement_id"], r["quantity"]) for r in items],
+                         [(42, 17, 4), (75, 17, 6), (108, 91, 5)])
+        for _ in range(2):
+            store = WarehouseStore(path, seed=False)
+            self._assert_movement_keys(store)
+            self.assertEqual(self._query_rows(path, "SELECT * FROM movements ORDER BY id"),
+                             [dict(r, line_freight=0, line_cost=0) for r in movements])
+            self.assertEqual(self._query_rows(path, "SELECT * FROM movement_items ORDER BY id"), items)
+            self.assertIn("idx_history_batch", [r["name"] for r in self._query_rows(path, "PRAGMA index_list(movements)")])
+        self._assert_movement_inbound(store, 1)
+        self.assertEqual(self._query_rows(path, "SELECT id FROM movements WHERE batch='AFTER'"), [{"id": 151}])
+
+    def _simulate_old_movement_rename(self):
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("PRAGMA legacy_alter_table=OFF")
+            ddl = conn.execute("SELECT sql FROM sqlite_master WHERE name='movements'").fetchone()[0]
+            conn.execute("CREATE TABLE movement_links(ref INTEGER REFERENCES movements(id))")
+            conn.execute("INSERT INTO movement_links SELECT id FROM movements")
+            conn.execute("ALTER TABLE movements RENAME TO movements_v50")
+            conn.execute(ddl)
+            conn.execute("INSERT INTO movements SELECT * FROM movements_v50")
+        self.assertEqual([r["table"] for r in self.rows_sql("PRAGMA foreign_key_list(movement_items)")
+                          if r["from"] == "movement_id"], ["movements_v50"])
+
+    def test_movement_items_repairs_dangling_v50_foreign_keys(self):
+        part = self.store.create_part({"code": "FK", "name": "旧流水"})
+        self.store.add_movement(part["id"], {"kind": "inbound", "quantity": 6})
+        items = self.rows_sql("SELECT * FROM movement_items")
+        self._simulate_old_movement_rename()
+        self.exec_sql("DROP TABLE movements_v50")
+        # 新版库中也可能同时存在正常引用正式表名的对象。
+        self.exec_sql("CREATE VIEW movement_summary AS SELECT id,quantity FROM movements")
+        self.exec_sql("CREATE TABLE movement_notes(ref INTEGER REFERENCES movements(id))")
+        self.exec_sql("""CREATE TRIGGER note_inbound AFTER INSERT ON movement_items BEGIN
+                         INSERT INTO movement_notes SELECT id FROM movements WHERE id=NEW.movement_id; END""")
+        self.assertEqual({r["table"] for r in self.rows_sql("PRAGMA foreign_key_check")},
+                         {"movement_items", "movement_links"})
+
+        repaired = WarehouseStore(self.db_path, seed=False)
+        self._assert_movement_keys(repaired)
+        self.assertEqual([r["table"] for r in self.rows_sql("PRAGMA foreign_key_list(movement_links)")], ["movements"])
+        self.assertEqual(self.rows_sql("SELECT * FROM movement_items"), items)
+        backups = list(self.db_path.parent.glob("r3.db.bak-v5.1-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual({r["parent"] for r in self._query_rows(backups[0], "PRAGMA foreign_key_check")},
+                         {"movements_v50"})
+        epoch = repaired.epoch()
+        reopened = WarehouseStore(self.db_path, seed=False)
+        self.assertEqual(reopened.epoch(), epoch)
+        self.assertEqual(list(self.db_path.parent.glob("r3.db.bak-v5.1-*")), backups)
+        self._assert_movement_inbound(reopened, part["id"])
+        self.assertEqual(self.rows_sql("SELECT quantity FROM movement_summary ORDER BY id"),
+                         [{"quantity": 6}, {"quantity": 1}])
+        self.assertEqual(self.rows_sql("SELECT ref FROM movement_notes"), [{"ref": 2}])
+
+    def test_movement_items_repairs_empty_dangling_fk(self):
+        part = self.store.create_part({"code": "EMPTY", "name": "空流水"})
+        self._simulate_old_movement_rename()
+        self.exec_sql("DROP TABLE movements_v50")
+        self.assertEqual(self.rows_sql("PRAGMA foreign_key_check"), [])  # 没有明细时，行级检查发现不了坏引用
+        self._assert_movement_inbound(WarehouseStore(self.db_path, seed=False), part["id"])
+
+    def test_movement_items_recovers_partial_v50_copy(self):
+        part = self.store.create_part({"code": "COPY", "name": "未完成复制"})
+        for qty in (3, 7):
+            self.store.add_movement(part["id"], {"kind": "inbound", "quantity": qty})
+        original = self.rows_sql("SELECT * FROM movements ORDER BY id")
+        self._simulate_old_movement_rename()
+        self.exec_sql("DELETE FROM movements WHERE quantity=7")
+        self.assertEqual(len(self.rows_sql("SELECT * FROM movements")), 1)
+        for _ in range(2):
+            store = WarehouseStore(self.db_path, seed=False)
+            self._assert_movement_keys(store)
+            self.assertEqual(self.rows_sql("SELECT * FROM movements ORDER BY id"), original)
+            self.assertEqual(self.rows_sql("SELECT name FROM sqlite_master WHERE name IN ('movements_v50','movements_new')"), [])
+        self._assert_movement_inbound(store, part["id"])
+
+    def test_movement_items_conflicting_v50_copy_rolls_back(self):
+        part = self.store.create_part({"code": "DUP", "name": "冲突流水"})
+        self.store.add_movement(part["id"], {"kind": "inbound", "quantity": 3})
+        self._simulate_old_movement_rename()
+        self.exec_sql("UPDATE movements SET quantity=7")
+        with self.assertRaises(sqlite3.IntegrityError):
+            WarehouseStore(self.db_path, seed=False)
+        self.assertEqual(self.rows_sql("SELECT quantity FROM movements"), [{"quantity": 7}])
+        self.assertEqual(self.rows_sql("SELECT quantity FROM movements_v50"), [{"quantity": 3}])
+        self.assertEqual(self.rows_sql("SELECT name FROM sqlite_master WHERE name='movements_new'"), [])
+
+    def test_movement_items_missing_parent_rolls_back_fk_repair(self):
+        part = self.store.create_part({"code": "GAP", "name": "缺失主记录"})
+        self.store.add_movement(part["id"], {"kind": "inbound", "quantity": 5})
+        self._simulate_old_movement_rename()
+        self.exec_sql("DROP TABLE movements_v50")
+        self.exec_sql("DELETE FROM movements")
+        # 无法恢复父行时，不能通过删明细或伪造流水来让检查通过。
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "流水迁移后外键检查失败"):
+            WarehouseStore(self.db_path, seed=False)
+        self.assertEqual(self.rows_sql("SELECT id FROM movements"), [])
+        self.assertEqual(self.rows_sql("SELECT movement_id,quantity FROM movement_items"),
+                         [{"movement_id": 1, "quantity": 5}])
+        self.assertEqual({r["parent"] for r in self.rows_sql("PRAGMA foreign_key_check")}, {"movements_v50"})
 
     @staticmethod
     def _query_rows(path, sql):

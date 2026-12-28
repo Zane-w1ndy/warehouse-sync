@@ -860,6 +860,13 @@ class WarehouseStore:
         finally:
             connection.close()
 
+    @staticmethod
+    def _has_v50_movement_fk(connection: sqlite3.Connection) -> bool:
+        # 空子表不会产生 foreign_key_check 记录，必须检查外键定义本身。
+        return connection.execute("""SELECT 1 FROM sqlite_master AS t, pragma_foreign_key_list(t.name) AS fk
+                                     WHERE t.type='table' AND fk."table"='movements_v50' COLLATE NOCASE
+                                     LIMIT 1""").fetchone() is not None
+
     @classmethod
     def _v51_migration_plan(cls, connection: sqlite3.Connection) -> set[str]:
         """备份和实际重建共用同一份升级计划，检查建表前的原始结构。"""
@@ -886,8 +893,10 @@ class WarehouseStore:
         if "parts" in tables and connection.execute(f"SELECT 1 FROM parts WHERE {part_filter} LIMIT 1").fetchone():
             plan.add("part_defaults")
         movement_sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='movements'").fetchone()
-        if movement_sql and any(kind not in movement_sql[0] for kind in ("'loan'", "'return'")):
+        if "movements_v50" in tables or (movement_sql and any(kind not in movement_sql[0] for kind in ("'loan'", "'return'"))):
             plan.add("rebuild_movements")
+        if cls._has_v50_movement_fk(connection):
+            plan.add("repair_movement_fks")
         dims = ["part_id", "location_id", "batch", "serial_no", "expiry_date", "status"]
         if "stock_items" in tables:
             stock_cols = columns("stock_items")
@@ -992,6 +1001,10 @@ class WarehouseStore:
                     [version] + [item["part_id"] for item in repaired],
                 )
                 self._audit(connection, "reconcile", "database", None, {"repaired": repaired}, "system", version)
+            if plan & {"rebuild_movements", "repair_movement_fks"}:
+                violation = connection.execute("PRAGMA foreign_key_check").fetchone()
+                if violation:
+                    raise sqlite3.IntegrityError(f"流水迁移后外键检查失败：{tuple(violation)}")
             connection.commit()
         except Exception:
             connection.rollback()
@@ -1012,6 +1025,49 @@ class WarehouseStore:
     def _backup_before_v5(db_file: Path) -> Path:
         return WarehouseStore._backup_before(db_file, "v5")
 
+    @staticmethod
+    def _rebuild_movements(connection: sqlite3.Connection) -> None:
+        """在启动事务内先复制再切换，正式表名始终留给子表引用。"""
+        objects = connection.execute("""SELECT sql FROM sqlite_master WHERE tbl_name='movements'
+                                        AND type IN ('index','trigger') AND sql IS NOT NULL""").fetchall()
+        connection.execute(MOVEMENTS_TABLE_SQL.replace("IF NOT EXISTS movements", "movements_new", 1))
+        columns = [r[1] for r in connection.execute("PRAGMA table_info(movements_new)")]
+        for source in ("movements", "movements_v50"):
+            old = {r[1] for r in connection.execute(f"PRAGMA table_info({source})")}
+            if not old:
+                continue
+            if "id" not in old:
+                raise sqlite3.IntegrityError(f"{source} 缺少流水 ID，无法安全迁移")
+            shared = ", ".join(name for name in columns if name in old)
+            select = f"SELECT {shared} FROM {source}"
+            if source == "movements_v50":
+                # 中断的复制可能只完成了一部分。仅去掉共有列完全相同的行，同 ID 异值由唯一约束阻止并回滚。
+                select += f" EXCEPT SELECT {shared} FROM movements_new"
+            connection.execute(f"INSERT INTO movements_new({shared}) {select}")
+
+        # 已删除流水的 ID 也不能再次分配。
+        connection.execute("""UPDATE sqlite_sequence SET seq=(SELECT MAX(seq) FROM sqlite_sequence
+                              WHERE name IN ('movements','movements_v50','movements_new'))
+                              WHERE name='movements_new'""")
+        connection.execute("DROP TABLE IF EXISTS movements_v50")
+        connection.execute("DROP TABLE movements")
+        connection.execute("ALTER TABLE movements_new RENAME TO movements")
+        for (sql,) in objects:
+            connection.execute(sql)
+
+    @classmethod
+    def _repair_movement_fks(cls, connection: sqlite3.Connection) -> None:
+        # 此时残表已合并，正式表结构完整。连续改名再改回，期间不删表、不复制数据。
+        # SQLite 同步改写所有子表、视图和触发器，第二次改名将新旧两组引用一起指回正式表。
+        connection.execute("PRAGMA legacy_alter_table = OFF")
+        try:
+            connection.execute("ALTER TABLE movements RENAME TO movements_v50")
+            connection.execute("ALTER TABLE movements_v50 RENAME TO movements")
+        finally:
+            connection.execute("PRAGMA legacy_alter_table = ON")
+        if cls._has_v50_movement_fk(connection):
+            raise sqlite3.IntegrityError("流水迁移后仍有外键指向 movements_v50")
+
     def _ensure_v51_schema(self, connection: sqlite3.Connection, plan: set[str]) -> None:
         """v5.0 → v5.1 就地升级（幂等）：自定义属性列、盘点批次列、借出/归还流水类型、新表与库位根迁移。"""
         part_columns = {row[1] for row in connection.execute("PRAGMA table_info(parts)")}
@@ -1021,17 +1077,9 @@ class WarehouseStore:
         if "batch" not in sheet_columns:
             connection.execute("ALTER TABLE count_sheets ADD COLUMN batch TEXT NOT NULL DEFAULT ''")
         if "rebuild_movements" in plan:
-            connection.execute("ALTER TABLE movements RENAME TO movements_v50")
-            connection.execute(MOVEMENTS_TABLE_SQL)
-            old_columns = [row[1] for row in connection.execute("PRAGMA table_info(movements_v50)")]
-            shared = [column for column in (
-                "id", "part_id", "kind", "quantity", "reason", "note", "operator", "request_id", "version", "created_at",
-                "location_id", "target_location_id", "batch", "serial_no", "expiry_date", "unit_cost", "amount", "ref_no",
-                "line_freight", "line_cost",
-            ) if column in old_columns]
-            column_list = ", ".join(shared)
-            connection.execute(f"INSERT INTO movements({column_list}) SELECT {column_list} FROM movements_v50")
-            connection.execute("DROP TABLE movements_v50")
+            self._rebuild_movements(connection)
+        if "repair_movement_fks" in plan:
+            self._repair_movement_fks(connection)
         movement_columns = {row[1] for row in connection.execute("PRAGMA table_info(movements)")}
         for column, definition in (("line_freight", "REAL NOT NULL DEFAULT 0"), ("line_cost", "REAL NOT NULL DEFAULT 0")):
             if column not in movement_columns:
