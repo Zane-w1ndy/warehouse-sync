@@ -63,7 +63,8 @@ class StoreTests(unittest.TestCase):
     def test_csv_export_import_and_backup_restore(self):
         csv_text = self.store.export_parts_csv()
         self.assertTrue(csv_text.startswith("编码,名称"))
-        result = self.store.import_parts_csv("编码,名称,库存,单位,单价,供应商,库位,备注\nIMP-1,导入测试件,7,个,3.5,测试供应商,C-1-1,备注A\nBRG-6204,深沟球轴承改名,,个,,新供应商,,\n")
+        # B26：仅资料模式（apply_stock=False）新建编码期初库存为 0；这里显式用期初/盘点模式建立期初库存
+        result = self.store.import_parts_csv("编码,名称,库存,单位,单价,供应商,库位,备注\nIMP-1,导入测试件,7,个,3.5,测试供应商,C-1-1,备注A\nBRG-6204,深沟球轴承改名,,个,,新供应商,,\n", apply_stock=True)
         self.assertEqual(result["created"], 1)
         self.assertEqual(result["updated"], 1)
         self.assertEqual(result["errors"], [])

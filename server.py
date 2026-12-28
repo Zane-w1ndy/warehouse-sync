@@ -249,6 +249,23 @@ def as_cost(value: Any, field: str = "单价") -> Decimal:
         raise AppError(f"{field}必须是有限的非负金额") from exc
 
 
+def as_price(value: Any, field: str = "单价") -> float:
+    """两位小数价格（元）：按十进制四舍五入（ROUND_HALF_UP），2.675 → 2.68，避免二进制浮点半偶数误差。"""
+    if value in (None, ""):
+        return 0.0
+    if isinstance(value, bool):
+        raise AppError(f"{field} 必须是数字")
+    try:
+        amount = Decimal(str(value).strip() if isinstance(value, str) else str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise AppError(f"{field} 必须是数字") from exc
+    if not amount.is_finite():
+        raise AppError(f"{field} 必须是数字")
+    if amount < 0:
+        raise AppError(f"{field} 不能小于 0")
+    return float(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
 def stock_status(value: Any) -> str:
     status = as_text(value, "库存状态") or "available"
     if status not in {"available", "quarantine", "expired"}:
@@ -2142,7 +2159,7 @@ class WarehouseStore:
         safe_stock = as_int(payload.get("safe_stock", 0), "安全库存")
         min_stock = as_int(payload.get("min_stock", safe_stock), "最低库存")
         unit = as_text(payload.get("unit"), "单位") or "件"
-        unit_price = as_number(payload.get("unit_price"), "单价")
+        unit_price = as_price(payload.get("unit_price"), "单价")
         avg_cost = self._money4(as_cost(payload.get("avg_cost", unit_price), "平均成本"))
         expiry_date = self._as_date(payload.get("expiry_date"), "效期")
         status = stock_status(payload.get("status"))
@@ -2202,7 +2219,7 @@ class WarehouseStore:
             "min_stock": as_int(payload.get("min_stock", row["min_stock"]), "最低库存"),
             "avg_cost": self._money4(as_cost(payload["avg_cost"], "平均成本")) if "avg_cost" in payload else row["avg_cost"],
             "unit": as_text(payload.get("unit", row["unit"]), "单位") or "件",
-            "unit_price": as_number(payload.get("unit_price", row["unit_price"]), "单价"),
+            "unit_price": as_price(payload.get("unit_price", row["unit_price"]), "单价"),
             "supplier": as_text(payload.get("supplier", row["supplier"]), "供应商"),
             "location": as_text(payload.get("location", row["location"]), "库位"),
             "note": as_text(payload.get("note", row["note"]), "备注"),
@@ -3754,8 +3771,10 @@ class WarehouseStore:
                 return str(local_value).strip() == str(external_value).strip()
         if field == "unit_price":
             try:
-                return round(float(local_value), 2) == round(float(external_value), 2)
-            except (TypeError, ValueError):
+                left = Decimal(str(local_value).strip() if isinstance(local_value, str) else str(local_value))
+                right = Decimal(str(external_value).strip() if isinstance(external_value, str) else str(external_value))
+                return left.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) == right.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            except (InvalidOperation, ValueError):
                 return str(local_value).strip() == str(external_value).strip()
         return str(local_value if local_value is not None else "").strip() == str(external_value if external_value is not None else "").strip()
 
@@ -4043,9 +4062,11 @@ class WarehouseStore:
             ])
         return output.getvalue()
 
+    CSV_FIELD_LIMIT = 131072
+    CSV_MAX_ROWS = 5000
+
     @staticmethod
-    def _parse_csv_rows(text: str, attr_fields: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
-        cleaned = (text or "").lstrip("\ufeff")
+    def _csv_aliases() -> dict[str, str]:
         aliases = {
             "code": ["code", "编码", "零部件编码", "料号"],
             "name": ["name", "名称", "零部件名称"],
@@ -4063,68 +4084,189 @@ class WarehouseStore:
             "note": ["note", "备注"],
             "version": ["version", "版本"],
         }
-        reader = csv.DictReader(io.StringIO(cleaned))
-        if not reader.fieldnames:
-            raise AppError("CSV 内容为空或缺少表头")
-        mapping: dict[str, str] = {}
-        for field_name in reader.fieldnames:
-            normalized = (field_name or "").strip().lower()
-            for target, names in aliases.items():
-                if normalized in [name.lower() for name in names]:
-                    mapping[field_name] = target
-            raw_name = (field_name or "").strip()
-            for prefix in ("属性:", "属性：", "attr:", "attr："):
-                if raw_name.lower().startswith(prefix):
-                    column = raw_name[len(prefix):].strip()
-                    for field in attr_fields or []:
-                        if column in {_attr_field_label(field), field["key"]}:
-                            mapping[field_name] = f"custom:{field['key']}"
-                            break
-                    break
+        return {name.lower(): target for target, names in aliases.items() for name in names}
+
+    @classmethod
+    def _map_csv_header(cls, header: list[str], attr_fields: list[dict[str, Any]] | None, template_version: str = "") -> dict[int, str]:
+        """把表头列映射到规范字段：同义列/属性列重复即拒绝；未定义属性列列出名称与模板版本。"""
+        alias_lookup = cls._csv_aliases()
+        attr_lookup: dict[str, str] = {}
+        for field in attr_fields or []:
+            key = str(field.get("key") or "").strip()
+            if not key:
+                continue
+            attr_lookup[key.lower()] = key
+            label = _attr_field_label(field).strip()
+            if label:
+                attr_lookup.setdefault(label.lower(), key)
+        mapping: dict[int, str] = {}
+        seen: dict[str, tuple[int, str]] = {}
+        unknown_attrs: list[str] = []
+        for index, raw in enumerate(header):
+            shown = (raw or "").strip()
+            normalized = shown.lower()
+            target = alias_lookup.get(normalized)
+            if target is None:
+                for prefix in ("属性:", "属性：", "attr:", "attr："):
+                    if normalized.startswith(prefix):
+                        column = shown[len(prefix):].strip()
+                        attr_key = attr_lookup.get(column.lower()) if column else None
+                        if attr_key is not None:
+                            target = f"custom:{attr_key}"
+                        else:
+                            unknown_attrs.append(f"第 {index + 1} 列「{shown}」")
+                        break
+            if target is None:
+                continue
+            if target in seen:
+                first_index, first_shown = seen[target]
+                raise AppError(
+                    f"CSV 表头字段冲突：第 {first_index + 1} 列「{first_shown}」与第 {index + 1} 列「{shown}」"
+                    f"都对应字段 {target}，请只保留其中一列"
+                )
+            seen[target] = (index, shown)
+            mapping[index] = target
+        if unknown_attrs:
+            raise AppError(
+                "CSV 属性列未在属性模板中定义：" + "、".join(unknown_attrs)
+                + f"（属性模板版本：{template_version or '未配置'}）；请先在属性模板中定义或删除这些列"
+            )
         if "code" not in mapping.values():
             raise AppError("CSV 表头必须包含 编码(code)")
-        parsed = []
-        for row in reader:
-            if not any((value or "").strip() for value in row.values()):
+        return mapping
+
+    @staticmethod
+    def _csv_error_text(exc: csv.Error, line: int) -> str:
+        detail = str(exc)
+        if "field larger than field limit" in detail:
+            return f"CSV 解析失败：第 {line} 行起存在超过 {WarehouseStore.CSV_FIELD_LIMIT} 字符的超长字段，请拆分或修正引号后重试"
+        if "unexpected end of data" in detail or "newline inside string" in detail:
+            return f"CSV 解析失败：第 {line} 行起存在未闭合的引号，无法确定行边界，已整段拒绝"
+        return f"CSV 解析失败（第 {line} 行附近）：{detail}"
+
+    @classmethod
+    def _parse_csv_rows(cls, text: str, attr_fields: list[dict[str, Any]] | None = None, template_version: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """严格解析 CSV，返回 (数据行, 行级错误)。
+
+        每行带 _line/_line_end（物理行起止，1 起算）；空行跳过但行号照常累计，带引号换行合法保留。
+        未闭合引号、超长字段、表头/属性列冲突在写入前整段拒绝；错列等行级错误只拒绝该行并继续其余行。
+        """
+        cleaned = (text or "").lstrip("\ufeff")
+        reader = csv.reader(io.StringIO(cleaned, newline=""), strict=True)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise AppError("CSV 内容为空或缺少表头") from None
+        except csv.Error as exc:
+            raise AppError(cls._csv_error_text(exc, 1)) from None
+        if not header or not any((name or "").strip() for name in header):
+            raise AppError("CSV 内容为空或缺少表头")
+        mapping = cls._map_csv_header(header, attr_fields, template_version)
+        width = len(header)
+        last_line = reader.line_num
+        rows: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        while True:
+            start_line = last_line + 1
+            try:
+                record = next(reader)
+            except StopIteration:
+                break
+            except csv.Error as exc:
+                # 无法确定后续行边界：整段拒绝（此时尚未写入任何数据）
+                raise AppError(cls._csv_error_text(exc, start_line)) from None
+            end_line = reader.line_num
+            last_line = end_line
+            if not any((cell or "").strip() for cell in record):
                 continue
-            parsed.append({mapping[key]: (value or "").strip() for key, value in row.items() if key in mapping})
-        if len(parsed) > 5000:
-            raise AppError("单次最多导入 5000 行")
-        return parsed
+            if len(record) != width:
+                if len(record) > width:
+                    extra = "、".join(f"「{str(cell).strip()[:30]}」" for cell in record[width:width + 3])
+                    message = f"第 {start_line} 行错列：表头 {width} 列，该行有 {len(record)} 列，多出 {len(record) - width} 列（{extra}）"
+                else:
+                    missing = "、".join(f"「{(header[i] or '').strip()}」" for i in range(len(record), width))
+                    message = f"第 {start_line} 行错列：表头 {width} 列，该行仅 {len(record)} 列（缺少 {missing}）"
+                errors.append({"line": start_line, "line_end": end_line, "message": message})
+                continue
+            row: dict[str, Any] = {mapping[i]: (record[i] or "").strip() for i in mapping}
+            row["_line"] = start_line
+            row["_line_end"] = end_line
+            rows.append(row)
+        if len(rows) + len(errors) > cls.CSV_MAX_ROWS:
+            raise AppError(f"单次最多导入 {cls.CSV_MAX_ROWS} 行")
+        return rows, errors
 
     def import_parts_csv(self, text: str, operator: str = "local-user", apply_stock: bool = False) -> dict[str, Any]:
         """按行导入 CSV：每行一个 SAVEPOINT，整行全部成功才提交，失败整行回滚。
 
-        默认只更新资料、不动库存；只有 apply_stock=True 时才按 CSV 库存做盘点调整。
+        apply_stock=False（仅资料模式）：只更新资料，不动任何库存；新编码的期初库存为 0。
+        apply_stock=True（期初/盘点调整模式）：新编码按 CSV 库存建立期初库存，已存在编码按 CSV 库存做盘点调整。
+        同一文件内同一编码重复行：内容完全一致去重；内容不一致列出双方行号并全部拒绝。
         若 CSV 带「版本」列，会按导出时的版本做乐观锁校验，防止旧表覆盖新变更。
         """
-        created = updated = adjusted = 0
+        created = updated = adjusted = initial = duplicates = 0
         errors: list[dict[str, Any]] = []
         meta_fields = ("name", "spec", "warehouse", "batch", "safe_stock", "min_stock", "unit", "unit_price", "avg_cost", "supplier", "location", "note", "version")
         with self._write_lock, self.connect() as connection:
-            rows = self._parse_csv_rows(text, self._attr_fields_conn(connection))
+            attr_fields = self._attr_fields_conn(connection)
+            tpl_row = connection.execute("SELECT updated_at FROM attr_template WHERE id=1").fetchone()
+            template_version = (tpl_row["updated_at"] if tpl_row else "") or ""
+            rows, errors = self._parse_csv_rows(text, attr_fields, template_version)
+
+            # 文件内同编码重复：完全一致可去重，不一致列出双方行号并整组拒绝（不写入）
+            by_code: dict[str, list[dict[str, Any]]] = {}
+            for row in rows:
+                code = row.get("code", "")
+                if code:
+                    by_code.setdefault(code, []).append(row)
+            blocked: set[int] = set()
+            for code, group in by_code.items():
+                if len(group) < 2:
+                    continue
+                signatures = {
+                    tuple(sorted((key, value) for key, value in item.items() if not key.startswith("_")))
+                    for item in group
+                }
+                if len(signatures) == 1:
+                    for duplicate_row in group[1:]:
+                        blocked.add(id(duplicate_row))
+                        duplicates += 1
+                    continue
+                lines = "、".join(str(item["_line"]) for item in group)
+                for item in group:
+                    blocked.add(id(item))
+                    errors.append({"line": item["_line"], "line_end": item["_line_end"], "code": code,
+                                   "message": f"同一文件内编码 {code} 出现在第 {lines} 行且内容不一致，请先合并为一行再导入"})
+            rows = [row for row in rows if id(row) not in blocked]
+            errors.sort(key=lambda item: item.get("line", 0))
+
             connection.execute("BEGIN IMMEDIATE")
             try:
-                for index, row in enumerate(rows, start=2):
+                for row in rows:
+                    index = row["_line"]
+                    end_line = row["_line_end"]
                     code = row.get("code", "")
                     if not code:
-                        errors.append({"line": index, "message": "编码为空"})
+                        errors.append({"line": index, "line_end": end_line, "message": "编码为空"})
                         continue
                     connection.execute("SAVEPOINT row_import")
                     try:
                         stock_value = None
                         if row.get("stock", "") != "":
                             stock_value = as_strict_int(row["stock"], "库存", 0)
-                        custom_columns_present = any(key.startswith("custom:") for key in row)
-                        custom_values = {key[7:]: value for key, value in row.items() if key.startswith("custom:") and value != ""}
+                        custom_columns_present = any(isinstance(key, str) and key.startswith("custom:") for key in row)
+                        custom_values = {key[7:]: value for key, value in row.items() if isinstance(key, str) and key.startswith("custom:") and value != ""}
                         current_row = connection.execute("SELECT * FROM parts WHERE code=? AND active=1", (code,)).fetchone()
                         if current_row is None:
-                            payload = {key: value for key, value in row.items() if value != "" and key not in ("version", "stock") and not key.startswith("custom:")}
+                            payload = {key: value for key, value in row.items() if isinstance(key, str) and not key.startswith("_") and value != "" and key not in ("version", "stock") and not key.startswith("custom:")}
                             if custom_columns_present:
                                 payload["custom_fields"] = custom_values
-                            payload["stock"] = stock_value or 0
+                            # 仅资料模式不动库存：新编码期初一律为 0；只有显式 apply_stock=True 才按期初建立库存
+                            payload["stock"] = (stock_value or 0) if apply_stock else 0
                             self._create_part_conn(connection, payload, operator)
                             created += 1
+                            if apply_stock and (stock_value or 0) > 0:
+                                initial += 1
                         else:
                             metadata = {key: row[key] for key in meta_fields if key in row and row[key] != ""}
                             if custom_columns_present:
@@ -4143,12 +4285,14 @@ class WarehouseStore:
                     except AppError as exc:
                         connection.execute("ROLLBACK TO SAVEPOINT row_import")
                         connection.execute("RELEASE SAVEPOINT row_import")
-                        errors.append({"line": index, "code": code, "message": str(exc)})
+                        errors.append({"line": index, "line_end": end_line, "code": code, "message": str(exc)})
                 connection.commit()
             except Exception:
                 connection.rollback()
                 raise
-        return {"created": created, "updated": updated, "adjusted": adjusted, "errors": errors, "total": len(rows), "apply_stock": bool(apply_stock)}
+            errors.sort(key=lambda item: item.get("line", 0))
+        return {"created": created, "updated": updated, "adjusted": adjusted, "initial": initial, "duplicates": duplicates,
+                "errors": errors, "total": len(rows) + len(errors), "apply_stock": bool(apply_stock)}
 
     def backup_bytes(self) -> bytes:
         with self.connect() as connection:

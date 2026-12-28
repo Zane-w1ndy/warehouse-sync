@@ -533,12 +533,12 @@ async function handleImportFile(event) {
   event.target.value = '';
   if (!file) return;
   if (!confirm(`确定从「${file.name}」导入零部件吗？\n· 新编码会新增；已存在的编码会更新资料；\n· 每行要么整行成功，要么整行不生效。`)) return;
-  const applyStock = confirm('导入时是否同时按 CSV 中的库存做盘点调整？\n\n点「确定」= 同时调整库存（写入流水和审计）\n点「取消」= 仅更新资料，不动库存（推荐）');
+  const applyStock = confirm('导入时是否同时按 CSV 中的库存调整库存？\n\n点「确定」= 期初/盘点模式：新编码按期初库存入账，已存在编码按 CSV 库存做盘点调整（写入流水和审计）\n点「取消」= 仅资料模式（推荐）：不动任何库存，新编码期初库存为 0');
   try {
     const text = await file.text();
     const result = await api('/api/import/parts', { method: 'POST', body: JSON.stringify({ csv: text, apply_stock: applyStock }) });
-    let message = `导入完成：新增 ${result.created} 条，更新 ${result.updated} 条` + (result.adjusted ? `，盘点调整 ${result.adjusted} 条` : '');
-    if (result.errors.length) message += `，失败 ${result.errors.length} 条（第 ${result.errors[0].line} 行：${result.errors[0].message}）`;
+    let message = `导入完成：新增 ${result.created} 条` + (result.initial ? `（其中期初库存 ${result.initial} 条）` : '') + `，更新 ${result.updated} 条` + (result.adjusted ? `，盘点调整 ${result.adjusted} 条` : '') + (result.duplicates ? `，重复行去重 ${result.duplicates} 条` : '') + (applyStock ? '' : '，仅资料模式未改动库存');
+    if (result.errors.length) message += `，失败/跳过 ${result.errors.length} 条（第 ${result.errors[0].line} 行：${result.errors[0].message}）`;
     showToast(message, result.errors.length > 0);
     await loadDashboard();
   } catch (error) { showToast(error.message, true); }
