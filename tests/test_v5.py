@@ -10,6 +10,12 @@ from unittest.mock import patch
 from server import AppError, ConflictError, WarehouseStore
 
 
+try:
+    from v4_fixture import make_v4_database
+except ImportError:
+    from tests.v4_fixture import make_v4_database
+
+
 PROJECT_TEMP = Path(__file__).resolve().parents[1] / ".test-tmp"
 PROJECT_TEMP.mkdir(exist_ok=True)
 
@@ -38,9 +44,8 @@ class V5StoreTests(unittest.TestCase):
             connection.close()
 
     def test_v4_upgrade_preserves_stock_and_is_idempotent(self):
-        source = Path(__file__).resolve().parents[1] / "warehouse.db"
         path = Path(self.temp.name) / "old-v4.db"
-        shutil.copy2(source, path)
+        make_v4_database(path)
         before_connection = sqlite3.connect(path)
         before = before_connection.execute("SELECT id,stock FROM parts WHERE active=1 ORDER BY id").fetchall()
         before_connection.close()
@@ -61,9 +66,8 @@ class V5StoreTests(unittest.TestCase):
         self.assertEqual(first.epoch(), "2")
 
     def test_failed_migration_rolls_back_and_old_database_remains_readable(self):
-        source = Path(__file__).resolve().parents[1] / "warehouse.db"
         path = Path(self.temp.name) / "rollback-v4.db"
-        shutil.copy2(source, path)
+        make_v4_database(path)
         before_connection = sqlite3.connect(path)
         before = before_connection.execute("SELECT COUNT(*) FROM parts").fetchone()[0]
         before_connection.close()

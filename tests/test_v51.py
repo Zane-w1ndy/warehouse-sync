@@ -20,6 +20,12 @@ from server import (
 )
 
 
+try:
+    from v4_fixture import make_v4_database
+except ImportError:
+    from tests.v4_fixture import make_v4_database
+
+
 PROJECT_TEMP = Path(__file__).resolve().parents[1] / ".test-tmp"
 PROJECT_TEMP.mkdir(exist_ok=True)
 
@@ -127,9 +133,8 @@ class V51StoreTests(unittest.TestCase):
         self.assertEqual(next(p for p in upgraded.list_parts() if p["id"] == part["id"])["stock"], 3)
 
     def test_v4_database_upgrade_supports_loan_movement_and_default_root(self):
-        source = Path(__file__).resolve().parents[1] / "warehouse.db"
         path = Path(self.temp.name) / "old-v4.db"
-        shutil.copy2(source, path)
+        make_v4_database(path)
         store = WarehouseStore(path, seed=False)
         locations = store.list_locations()
         default_id = next(item["id"] for item in locations if item["code"] == "DEFAULT")
