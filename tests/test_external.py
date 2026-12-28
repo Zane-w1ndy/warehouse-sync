@@ -2,7 +2,10 @@ import json
 import sqlite3
 import threading
 import unittest
-from http.client import HTTPConnection
+if __package__:
+    from .http_fixture import http_connection
+else:
+    from http_fixture import http_connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -147,7 +150,6 @@ class ExternalHttpTests(unittest.TestCase):
         self.server = build_server("127.0.0.1", 0, f"{self.temp.name}/http.db")
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.port = self.server.server_address[1]
 
     def tearDown(self):
         self.server.shutdown()
@@ -155,7 +157,7 @@ class ExternalHttpTests(unittest.TestCase):
         self.temp.cleanup()
 
     def request(self, method, path, body=None):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection = http_connection(self.server)
         encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         connection.request(method, path, encoded, {"Content-Type": "application/json"} if encoded else {})
         response = connection.getresponse()

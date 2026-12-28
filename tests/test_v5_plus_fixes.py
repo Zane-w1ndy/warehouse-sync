@@ -4,7 +4,10 @@ from decimal import Decimal
 import threading
 import unittest
 from datetime import date, timedelta
-from http.client import HTTPConnection
+if __package__:
+    from .http_fixture import http_connection
+else:
+    from http_fixture import http_connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -216,12 +219,11 @@ class PlusStoreTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            port = server.server_address[1]
             store = server.warehouse_store  # type: ignore[attr-defined]
             part = next(p for p in store.list_parts() if p["stock"] >= 5)
-            _, sheet = self.http(port, "POST", "/api/counts", {"ref_no": "HC-409"})
+            _, sheet = self.http(server, "POST", "/api/counts", {"ref_no": "HC-409"})
             store.add_movement(part["id"], {"kind": "outbound", "quantity": 1})
-            status, body = self.http(port, "POST", f"/api/counts/{sheet['id']}/post", {
+            status, body = self.http(server, "POST", f"/api/counts/{sheet['id']}/post", {
                 "lines": [{"line_id": l["id"], "counted_quantity": l["book_quantity"]} for l in sheet["lines"]]
             })
             self.assertEqual(status, 409, body)
@@ -231,8 +233,8 @@ class PlusStoreTests(unittest.TestCase):
             thread.join(timeout=5)
 
     @staticmethod
-    def http(port, method, path, body=None):
-        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+    def http(server, method, path, body=None):
+        conn = http_connection(server)
         raw = json.dumps(body).encode("utf-8") if body is not None else None
         conn.request(method, path, raw, {"Content-Type": "application/json"} if raw else {})
         resp = conn.getresponse()
@@ -284,13 +286,12 @@ class PlusStoreTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            port = server.server_address[1]
             for payload in (
                 {"kind": "outbound", "quantity": 2, "location_code": "NOPE-99"},
                 {"kind": "inbound", "quantity": 2, "location_id": 999999},
                 {"kind": "outbound", "quantity": 2, "location": "NOPE-99"},
             ):
-                status, body = self.http(port, "POST", f"/api/parts/{part['id']}/movements", payload)
+                status, body = self.http(server, "POST", f"/api/parts/{part['id']}/movements", payload)
                 self.assertEqual(status, 400, body)
                 self.assertIn("库位", body["error"])
             # 停用库位同样 400
@@ -301,7 +302,7 @@ class PlusStoreTests(unittest.TestCase):
 
             # 显式有效但无货的库位：不能跨库位扣 DEFAULT
             self.store.create_location({"code": "EMPTY-L", "name": "空库位"})
-            status, _ = self.http(port, "POST", f"/api/parts/{part['id']}/movements", {"kind": "outbound", "quantity": 2, "location_code": "EMPTY-L"})
+            status, _ = self.http(server, "POST", f"/api/parts/{part['id']}/movements", {"kind": "outbound", "quantity": 2, "location_code": "EMPTY-L"})
             self.assertEqual(status, 400)
             self.assertEqual(next(p for p in self.store.list_parts() if p["id"] == part["id"])["stock"], 10)
 
@@ -324,11 +325,10 @@ class PlusStoreTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            port = server.server_address[1]
             store = server.warehouse_store  # type: ignore[attr-defined]
             part = store.create_part({"code": "REL-1", "name": "放行测试", "stock": 0})
             store.add_movement(part["id"], {"kind": "inbound", "quantity": 4, "status": "quarantine", "batch": "QB"})
-            status, result = self.http(port, "POST", "/api/stock/release", {"code": "REL-1", "batch": "QB"})
+            status, result = self.http(server, "POST", "/api/stock/release", {"code": "REL-1", "batch": "QB"})
             self.assertEqual(status, 200, result)
             self.assertEqual(result["quantity"], 4)
             self.assertEqual(result["part"]["stock"], 4)

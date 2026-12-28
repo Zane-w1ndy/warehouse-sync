@@ -3,7 +3,10 @@ import sqlite3
 import threading
 import unittest
 from datetime import date, timedelta
-from http.client import HTTPConnection
+if __package__:
+    from .http_fixture import http_connection
+else:
+    from http_fixture import http_connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -35,8 +38,8 @@ class R3FixesTests(unittest.TestCase):
             conn.close()
 
     @staticmethod
-    def http(port, method, path, body=None):
-        conn = HTTPConnection("127.0.0.1", port, timeout=5)
+    def http(server, method, path, body=None):
+        conn = http_connection(server)
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         conn.request(method, path, raw, {"Content-Type": "application/json"} if raw else {})
         resp = conn.getresponse()
@@ -73,7 +76,7 @@ class R3FixesTests(unittest.TestCase):
         try:
             s_part = server.warehouse_store.create_part({"code": "HQ", "name": "HTTP隔离件", "stock": 5})  # type: ignore[attr-defined]
             server.warehouse_store.add_movement(s_part["id"], {"kind": "inbound", "quantity": 6, "status": "quarantine"})  # type: ignore[attr-defined]
-            status, body = self.http(server.server_address[1], "POST", f"/api/parts/{s_part['id']}/movements",
+            status, body = self.http(server, "POST", f"/api/parts/{s_part['id']}/movements",
                                      {"kind": "outbound", "quantity": 2, "status": "quarantine"})
             self.assertEqual(status, 400, body)
         finally:
@@ -320,16 +323,15 @@ class R3FixesTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            port = server.server_address[1]
             s_part = server.warehouse_store.create_part({"code": "HRL", "name": "H", "stock": 0})  # type: ignore[attr-defined]
-            _, hloc = self.http(port, "POST", "/api/locations", {"code": "WA", "name": "A位"})
-            status, ok = self.http(port, "POST", "/api/inbound/batch", {"location_code": "WA", "lines": [{"part_id": s_part["id"], "quantity": 2}]})
+            _, hloc = self.http(server, "POST", "/api/locations", {"code": "WA", "name": "A位"})
+            status, ok = self.http(server, "POST", "/api/inbound/batch", {"location_code": "WA", "lines": [{"part_id": s_part["id"], "quantity": 2}]})
             self.assertEqual(status, 201, ok)
             self.assertEqual(ok["movements"][0]["location_id"], hloc["id"])
-            status, ok2 = self.http(port, "POST", "/api/inbound/batch", {"location_id": hloc["id"], "lines": [{"part_id": s_part["id"], "quantity": 1}]})
+            status, ok2 = self.http(server, "POST", "/api/inbound/batch", {"location_id": hloc["id"], "lines": [{"part_id": s_part["id"], "quantity": 1}]})
             self.assertEqual(status, 201, ok2)
             self.assertEqual(ok2["movements"][0]["location_id"], hloc["id"])
-            status, err = self.http(port, "POST", "/api/inbound/batch", {"location_id": 987654, "lines": [{"part_id": s_part["id"], "quantity": 2}]})
+            status, err = self.http(server, "POST", "/api/inbound/batch", {"location_id": 987654, "lines": [{"part_id": s_part["id"], "quantity": 2}]})
             self.assertEqual(status, 400, err)
         finally:
             server.shutdown()

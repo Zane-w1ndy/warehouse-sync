@@ -79,6 +79,14 @@
   </main>
   <script>
     const queue = [];
+    let previewVersion = 0;
+    const preview = document.getElementById('preview');
+    function clearPreview(message) {
+      previewVersion++;
+      preview.textContent = message;
+      document.getElementById('count-label').textContent = '0';
+      errorBox.textContent = '';
+    }
     const partSelect = document.getElementById('part-select');
     const sizeSelect = document.getElementById('label-size');
     const errorBox = document.getElementById('error-box');
@@ -91,6 +99,7 @@
       sizeSelect.innerHTML = (presets.presets || []).map(p => `<option value="${p.key}" ${p.key === presets.default ? 'selected' : ''}>${esc(p.label)}</option>`).join('');
     }
     function renderQueue() {
+      clearPreview(queue.length ? '队列已变更，请刷新预览。' : '队列暂无标签');
       document.getElementById('queue-body').innerHTML = queue.length
         ? queue.map((q, i) => `<tr><td>${esc(q.label)}</td><td>${q.quantity}</td><td><button class="btn btn-danger" data-i="${i}" type="button">移除</button></td></tr>`).join('')
         : '<tr><td colspan="3" class="muted">队列暂无标签</td></tr>';
@@ -108,26 +117,45 @@
       renderQueue();
     });
     async function renderLabels() {
-      errorBox.textContent = '';
-      if (!queue.length) { document.getElementById('preview').innerHTML = '<p class="muted">队列暂无标签</p>'; document.getElementById('count-label').textContent = '0'; return null; }
-      const res = await fetch('/api/labels/render', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ items: queue.map(q => ({ part_id: q.part_id, quantity: q.quantity })), size: sizeSelect.value }) });
-      const data = await res.json();
-      if (!res.ok) { errorBox.textContent = data.error || '生成标签失败'; return null; }
-      document.getElementById('preview').innerHTML = data.labels_html;
-      document.getElementById('preview').querySelectorAll('.label').forEach(el => { el.style.width = data.size.width_mm + 'mm'; el.style.minHeight = data.size.height_mm + 'mm'; });
-      document.getElementById('count-label').textContent = data.count;
-      return data;
+      clearPreview(queue.length ? '正在生成预览…' : '队列暂无标签');
+      if (!queue.length) return null;
+      const version = previewVersion;
+      try {
+        const res = await fetch('/api/labels/render', {
+          method: 'POST', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ items: queue.map(q => ({ part_id: q.part_id, quantity: q.quantity })), size: sizeSelect.value })
+        });
+        const data = await res.json();
+        if (version !== previewVersion) return null;
+        const expected = queue.reduce((total, item) => total + item.quantity, 0);
+        if (!res.ok || data.count !== expected || !data.html || !data.labels_html) {
+          throw new Error(data.error || '生成的标签不完整，已取消打印');
+        }
+        preview.innerHTML = data.labels_html;
+        document.getElementById('count-label').textContent = data.count;
+        errorBox.textContent = (data.warnings || []).join('。');
+        return { ...data, version };
+      } catch (error) {
+        if (version === previewVersion) {
+          clearPreview('暂无可打印标签');
+          errorBox.textContent = error.message;
+        }
+        return null;
+      }
     }
     document.getElementById('preview-btn').addEventListener('click', renderLabels);
     document.getElementById('print-btn').addEventListener('click', async () => {
       const data = await renderLabels();
-      if (!data) return;
+      if (!data || data.version !== previewVersion) return;
       const win = window.open('', '_blank');
       if (!win) { errorBox.textContent = '浏览器拦截了新窗口，请允许弹窗后重试'; return; }
       win.document.write(data.html);
       win.document.close();
       win.focus();
-      setTimeout(() => win.print(), 200);
+      setTimeout(() => {
+        if (data.version === previewVersion) win.print();
+        else win.close();
+      }, 200);
     });
     sizeSelect.addEventListener('change', renderLabels);
     init().catch(e => { errorBox.textContent = e.message; });

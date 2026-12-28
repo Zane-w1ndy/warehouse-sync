@@ -1,7 +1,11 @@
 import json
 import threading
 import unittest
-from http.client import HTTPConnection
+import uuid
+if __package__:
+    from .http_fixture import http_connection
+else:
+    from http_fixture import http_connection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -164,7 +168,6 @@ class HttpTests(unittest.TestCase):
         self.server = build_server("127.0.0.1", 0, f"{self.temp.name}/http.db")
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.port = self.server.server_address[1]
 
     def tearDown(self):
         self.server.shutdown()
@@ -172,7 +175,7 @@ class HttpTests(unittest.TestCase):
         self.temp.cleanup()
 
     def request(self, method, path, body=None):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection = http_connection(self.server)
         encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         connection.request(method, path, encoded, {"Content-Type": "application/json"} if encoded else {})
         response = connection.getresponse()
@@ -194,7 +197,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(compare["matched_count"], 1)
 
     def test_export_csv_has_bom_and_qr_endpoint_works(self):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection = http_connection(self.server)
         connection.request("GET", "/api/export/parts.csv")
         response = connection.getresponse()
         body = response.read()
@@ -202,7 +205,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertTrue(body.startswith(b"\xef\xbb\xbf"))
         self.assertIn("深沟球轴承".encode("utf-8"), body)
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection = http_connection(self.server)
         connection.request("GET", "/api/qr.svg?text=http%3A%2F%2F192.168.1.36%3A8765%2F")
         response = connection.getresponse()
         svg = response.read()
@@ -237,11 +240,11 @@ class HttpTests(unittest.TestCase):
 
 class AuthHttpTests(unittest.TestCase):
     def setUp(self):
+        self.test_password = uuid.uuid4().hex
         self.temp = TemporaryDirectory(dir=PROJECT_TEMP)
-        self.server = build_server("127.0.0.1", 0, f"{self.temp.name}/auth.db", password="s3cret-pass")
+        self.server = build_server("127.0.0.1", 0, f"{self.temp.name}/auth.db", password=self.test_password)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.port = self.server.server_address[1]
 
     def tearDown(self):
         self.server.shutdown()
@@ -249,7 +252,7 @@ class AuthHttpTests(unittest.TestCase):
         self.temp.cleanup()
 
     def request(self, method, path, body=None, headers=None):
-        connection = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection = http_connection(self.server)
         encoded = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
         merged = {"Content-Type": "application/json"} if encoded else {}
         merged.update(headers or {})
@@ -269,7 +272,7 @@ class AuthHttpTests(unittest.TestCase):
         self.assertEqual(status, 401)
         status, _ = self.request("POST", "/api/auth/login", {"password": "wrong"})
         self.assertEqual(status, 401)
-        status, login = self.request("POST", "/api/auth/login", {"password": "s3cret-pass"})
+        status, login = self.request("POST", "/api/auth/login", {"password": self.test_password})
         self.assertEqual(status, 200)
         token = login["token"]
         status, created = self.request("POST", "/api/parts", {"code": "AUTH-1", "name": "授权件", "stock": 3}, {"X-Auth-Token": token})

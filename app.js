@@ -150,13 +150,27 @@ async function loadAlerts() {
     $('#top-alert-count').classList.toggle('hidden', count === 0);
     $('#low-alert-list').innerHTML = state.alerts.low_stock?.length ? state.alerts.low_stock.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 最低 ${number(item.min_stock)}</small></div><strong class="danger-text">缺 ${number(item.shortage)}</strong></div>`).join('') : '<div class="empty-state">暂无低库存预警</div>';
     $('#expiry-alert-list').innerHTML = state.alerts.expiring?.length ? state.alerts.expiring.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · ${esc(item.location_code)} · ${esc(item.status)}</small></div><strong class="danger-text">${esc(item.expiry_date)}</strong></div>`).join('') : '<div class="empty-state">暂无效期预警</div>';
+    const exceptions = [
+      ...(state.alerts.inactive_stock || []).map(item => [item, '停用零件有库存']),
+      ...(state.alerts.zero_cost_review || []).map(item => [item, '零成本待核实']),
+    ];
+    $('#stock-exceptions').innerHTML = exceptions.length ? exceptions.map(([item, title]) =>
+      `<div class="data-row"><div><b>${esc(title)} · ${esc(item.code)}</b><small>${esc(item.location_code)} · 批次 ${esc(item.batch || '—')} · ${esc(item.status)}</small></div><strong>${number(item.quantity)}</strong></div>`
+    ).join('') : '<div class="empty-state">暂无异常库存</div>';
     $('#watch-alert-list').innerHTML = state.alerts.watch_list?.length ? state.alerts.watch_list.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 可用 ${number(item.stock)}</small></div><button class="button button-ghost" data-unwatch="${item.id}">移除</button></div>`).join('') : '<div class="empty-state">暂无关注零部件</div>';
-  } catch (error) { renderLoadError('#low-alert-list', error.message); renderLoadError('#expiry-alert-list', error.message); }
+  } catch (error) { renderLoadError('#low-alert-list', error.message); renderLoadError('#expiry-alert-list', error.message); renderLoadError('#stock-exceptions', error.message); }
 }
 async function loadTransfers() {
   try {
     const data = await api('/api/transfers');
-    $('#transfer-list').innerHTML = data.items?.length ? data.items.map((item) => `<div class="data-row"><div><b>${esc(item.code)} · ${esc(item.name)}</b><small>${esc(item.source_location_code || '')} → ${esc(item.target_location_code || '')} · 批次 ${esc(item.batch || '—')}${item.serial_no ? ` · 序列 ${esc(item.serial_no)}` : ''}${item.expiry_date ? ` · 效期 ${esc(item.expiry_date)}` : ''}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">暂无调拨记录</div>';
+    $('#transfer-list').innerHTML = data.items?.length ? data.items.map((item) => {
+      const describe = row => `批次 ${esc(row.batch || '—')}${row.serial_no ? ' · 序列 ' + esc(row.serial_no) : ''}${row.expiry_date ? ' · 效期 ' + esc(row.expiry_date) : ''}`;
+      const details = item.items?.length > 1
+        ? `<details><summary>${new Set(item.items.map(row => row.batch)).size > 1 ? '多批次' : describe(item)} · ${item.items.length} 条明细</summary>${item.items.map(row =>
+          `<small>${describe(row)} · ${esc(row.status)} × ${number(row.quantity)}</small>`).join('')}</details>`
+        : `<small>${describe(item)}</small>`;
+      return `<div class="data-row"><div><b>${esc(item.code)} · ${esc(item.name)}</b><small>${esc(item.source_location_code)} → ${esc(item.target_location_code)}</small>${details}</div><strong>${number(item.quantity)}</strong></div>`;
+    }).join('') : '<div class="empty-state">暂无调拨记录</div>';
   } catch (error) { renderLoadError('#transfer-list', error.message); }
 }
 async function loadCounts() {
@@ -170,7 +184,7 @@ async function loadReports(days = 7) {
     state.reportDays = days;
     const report = await api(`/api/reports?days=${days}`);
     const top = report.outbound_top || [];
-    $('#report-content').innerHTML = `<div class="report-grid"><article class="panel"><h2>出库 Top</h2><div class="data-list">${top.length ? top.map((item, index) => `<div class="data-row"><div><b>${index + 1}. ${esc(item.name)}</b><small>${esc(item.code)}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">窗口内暂无出库</div>'}</div></article><article class="panel"><h2>呆滞清单</h2><div class="data-list">${report.slow_moving?.length ? report.slow_moving.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 库龄 ${esc(item.earliest_inbound_at || '未知')}</small></div><strong>${number(item.stock)}</strong></div>`).join('') : '<div class="empty-state">暂无呆滞库存</div>'}</div></article><article class="panel report-wide"><h2>每日出入库快照</h2><div class="snapshot-list">${(report.daily || []).map((item) => `<div><span>${esc(item.date.slice(5))}</span><i style="width:${Math.min(100, item.inbound * 4)}%"></i><b>入 ${number(item.inbound)} · 出 ${number(item.outbound)}</b></div>`).join('')}</div></article></div>`;
+    $('#report-content').innerHTML = `<div class="report-grid"><article class="panel"><h2>出库 Top</h2><div class="data-list">${top.length ? top.map((item, index) => `<div class="data-row"><div><b>${index + 1}. ${esc(item.name)}</b><small>${esc(item.code)}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">窗口内暂无出库</div>'}</div></article><article class="panel"><h2>呆滞清单</h2><div class="data-list">${report.slow_moving?.length ? report.slow_moving.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 剩余库存最早入库 ${esc(item.earliest_inbound_at || '未知')}</small></div><strong>${number(item.stock)}</strong></div>`).join('') : '<div class="empty-state">暂无呆滞库存</div>'}</div></article><article class="panel report-wide"><h2>每日出入库快照</h2><div class="snapshot-list">${(report.daily || []).map((item) => `<div><span>${esc(item.date.slice(5))}</span><i style="width:${Math.min(100, item.inbound * 4)}%"></i><b>入 ${number(item.inbound)} · 出 ${number(item.outbound)}</b></div>`).join('')}</div></article></div>`;
   } catch (error) { renderLoadError('#report-content', error.message); }
 }
 
@@ -349,10 +363,10 @@ async function submitPart(event) {
 async function deletePart(id) {
   const part = state.parts.find((item) => item.id === id);
   if (!part) return;
-  const stockWarn = part.stock > 0 ? `\n注意：该零部件仍有库存 ${part.stock} ${part.unit || '件'}。` : '';
-  if (!confirm(`确定删除「${part.name}」（${part.code}）吗？${stockWarn}\n删除后列表不再显示，但审计记录会保留。`)) return;
+  if (part.stock > 0) return showToast('该零件仍有库存，请先处理库存', true);
+  if (!confirm('确定删除「' + part.name + '」（' + part.code + '）吗？审计记录会保留。')) return;
   try {
-    await api(`/api/parts/${id}?version=${encodeURIComponent(part.version)}`, { method: 'DELETE' });
+    await api(`/api/parts/${id}?require_empty=1&version=${encodeURIComponent(part.version)}`, { method: 'DELETE' });
     showToast('零部件已删除');
     await loadDashboard();
   } catch (error) {
@@ -811,7 +825,36 @@ $('#alerts-refresh').addEventListener('click', loadAlerts);
 document.querySelectorAll('.report-days').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('.report-days').forEach((item) => item.className = item === button ? 'button button-primary report-days' : 'button button-ghost report-days'); loadReports(Number(button.dataset.days)); }));
 $('#settings-external').addEventListener('click', openExternal);
 $('#settings-about').addEventListener('click', openAbout);
-$('#print-labels').addEventListener('click', () => { const labels = state.parts.map((part) => `<div class="print-label"><b>${esc(part.name)}</b><code>${esc(part.code)}</code><img src="/api/qr.svg?text=${encodeURIComponent(part.code)}"><small>${esc(part.location || '')}</small></div>`).join(''); const win = window.open('', '_blank'); if (!win) return; win.document.write(`<title>零件标签</title><style>body{font-family:Arial;display:grid;grid-template-columns:repeat(3,1fr);gap:10mm}.print-label{height:42mm;border:1px solid #ddd;padding:5mm;display:grid;grid-template-columns:1fr 25mm;gap:2mm;align-items:center}.print-label img{width:25mm;height:25mm;grid-row:1/4;grid-column:2}.print-label code{font-size:12px}</style>${labels}`); win.document.close(); win.focus(); win.print(); });
+$('#print-labels').addEventListener('click', async () => {
+  const win = window.open('', '_blank');
+  if (!win) return showToast('请允许弹窗后重试', true);
+  try {
+    const items = state.parts.map(part => ({ part_id: part.id, quantity: 1 }));
+    if (!items.length) throw new Error('暂无可打印的零件');
+    const pages = [];
+    for (let start = 0; start < items.length; start += 200) {
+      const batch = items.slice(start, start + 200);
+      const page = await api('/api/labels/render', {
+        method: 'POST', body: JSON.stringify({ items: batch })
+      });
+      if (!page.html || !page.labels_html || page.count !== batch.length) {
+        throw new Error(page.error || '生成的标签不完整，已取消打印');
+      }
+      pages.push(page);
+    }
+    const warnings = pages.flatMap(page => page.warnings || []);
+    if (warnings.length) showToast(warnings.join('。'));
+    win.document.write(pages[0].html);
+    win.document.close();
+    const container = win.document.querySelector('.labels');
+    for (const page of pages.slice(1)) container.insertAdjacentHTML('beforeend', page.labels_html);
+    win.focus();
+    win.print();
+  } catch (error) {
+    win.close();
+    showToast(error.message, true);
+  }
+});
 async function loadTransferStockItems() {
   const partId = $('#transfer-part').value;
   const source = $('#transfer-source').value;
