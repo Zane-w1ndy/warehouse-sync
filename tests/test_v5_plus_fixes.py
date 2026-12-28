@@ -208,7 +208,7 @@ class PlusStoreTests(unittest.TestCase):
         with self.assertRaises(ConflictError) as ctx:
             self.store.post_count_sheet(sheet["id"], {"lines": [{"line_id": sheet["lines"][0]["id"], "counted_quantity": 8}]})
         self.assertEqual(ctx.exception.status, 409)
-        self.assertEqual(self.store.get_count_sheet(sheet["id"])["status"], "draft")
+        self.assertEqual(self.store.get_count_sheet(sheet["id"])["status"], "needs_recount")
 
         fresh = self.store.create_count_sheet({"ref_no": "CV-2"})
         posted = self.store.post_count_sheet(fresh["id"], {"lines": [{"line_id": fresh["lines"][0]["id"], "counted_quantity": 8}]})

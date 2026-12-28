@@ -906,6 +906,8 @@ class WarehouseStore:
         if (not required.issubset(tables) or "custom_fields" not in columns("parts")
                 or "batch" not in columns("count_sheets") or not {"line_freight", "line_cost"} <= columns("movements")):
             plan.add("schema")
+        if "book_unit_cost" not in columns("loan_items") or "loan_item_id" not in columns("movement_items"):
+            plan.add("loan_tracking")
         part_filter = " OR ".join(f"({condition})" for _, condition in PART_BACKFILLS)
         if "parts" in tables and connection.execute(f"SELECT 1 FROM parts WHERE {part_filter} LIMIT 1").fetchone():
             plan.add("part_defaults")
@@ -1097,6 +1099,12 @@ class WarehouseStore:
             self._rebuild_movements(connection)
         if "repair_movement_fks" in plan:
             self._repair_movement_fks(connection)
+        # 旧借单按原实物成本计价。保留空快照以区分旧单和零成本新单，不推测历史流水关联。
+        if "loan_tracking" in plan:
+            if "book_unit_cost" not in {r[1] for r in connection.execute("PRAGMA table_info(loan_items)")}:
+                connection.execute("ALTER TABLE loan_items ADD COLUMN book_unit_cost REAL")
+            if "loan_item_id" not in {r[1] for r in connection.execute("PRAGMA table_info(movement_items)")}:
+                connection.execute("ALTER TABLE movement_items ADD COLUMN loan_item_id INTEGER REFERENCES loan_items(id) ON DELETE SET NULL")
         movement_columns = {row[1] for row in connection.execute("PRAGMA table_info(movements)")}
         for column, definition in (("line_freight", "REAL NOT NULL DEFAULT 0"), ("line_cost", "REAL NOT NULL DEFAULT 0")):
             if column not in movement_columns:
@@ -1238,7 +1246,8 @@ class WarehouseStore:
             location_id INTEGER REFERENCES locations(id), target_location_id INTEGER REFERENCES locations(id),
             batch TEXT NOT NULL DEFAULT '', serial_no TEXT NOT NULL DEFAULT '', expiry_date TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'available', quantity INTEGER NOT NULL CHECK(quantity>0),
-            unit_cost REAL NOT NULL DEFAULT 0, received_at TEXT NOT NULL DEFAULT '')""")
+            unit_cost REAL NOT NULL DEFAULT 0, received_at TEXT NOT NULL DEFAULT '',
+            loan_item_id INTEGER REFERENCES loan_items(id) ON DELETE SET NULL)""")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_movement_items_movement ON movement_items(movement_id)")
         connection.execute("""CREATE TABLE IF NOT EXISTS idempotency_requests (
             request_id TEXT PRIMARY KEY, operation TEXT NOT NULL, request_hash TEXT NOT NULL,
@@ -1258,7 +1267,7 @@ class WarehouseStore:
             serial_no TEXT NOT NULL DEFAULT '', expiry_date TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'available', quantity INTEGER NOT NULL CHECK(quantity>0),
             returned_quantity INTEGER NOT NULL DEFAULT 0 CHECK(returned_quantity>=0),
-            unit_cost REAL NOT NULL DEFAULT 0, received_at TEXT NOT NULL DEFAULT '')""")
+            unit_cost REAL NOT NULL DEFAULT 0, received_at TEXT NOT NULL DEFAULT '', book_unit_cost REAL)""")
         connection.execute("CREATE INDEX IF NOT EXISTS idx_loan_items_loan ON loan_items(loan_id,id)")
         connection.execute("""CREATE TABLE IF NOT EXISTS count_adjustments (
             id INTEGER PRIMARY KEY AUTOINCREMENT, ref_no TEXT NOT NULL UNIQUE,
@@ -1339,8 +1348,7 @@ class WarehouseStore:
     def _backfill_stock_item_costs(self, connection: sqlite3.Connection) -> None:
         """迁移/启动兜底：按零件以残值法回填 quantity>0 且 unit_cost 为 NULL 的在库明细成本。
 
-        缺失行单价 = (全部实物账面总价值 avg_cost*physical_qty - 已知明细总成本) / 缺失明细总数量，
-        使混合成本场景下明细总价值与零件账面总价值一致（全部缺失时自然还原为 avg_cost）。
+        将剩余金额按累计数量分摊到行，金额以百万分之一元计，单价保留与合并库存相同的精度。
         已填为非 NULL 的行不再改动（幂等）；若残值为负（异常数据），回退非负均价并写审计日志，不填负成本。
         """
         part_ids = [
@@ -1371,33 +1379,43 @@ class WarehouseStore:
                 continue
             physical_qty = known_qty + missing_qty
             book_value = Decimal(str(avg_cost or 0)) * physical_qty
-            remaining = book_value - known_value
-            unit_costs: dict[int, Decimal] = {}
+            scale = 1_000_000
+            book_units = int((book_value * scale).to_integral_value(rounding=ROUND_HALF_UP))
+            known_units = int((known_value * scale).to_integral_value(rounding=ROUND_HALF_UP))
+            remaining = book_units - known_units
+            unit_costs: dict[int, float] = {}
             if remaining >= 0:
-                unit_cost = (remaining / Decimal(missing_qty)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
-                for item_id, _ in missing_rows:
-                    unit_costs[item_id] = unit_cost
-                diff = remaining - unit_cost * missing_qty
-                if diff:
-                    max_id, max_qty = max(missing_rows, key=lambda item: item[1])
-                    unit_costs[max_id] = (unit_cost + diff / Decimal(max_qty)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+                # 相邻累计份额之差一定非负，最后一行累计值恰为全部残值。不能再把单价截成六位。
+                allocated = cumulative_qty = 0
+                for item_id, qty in missing_rows:
+                    cumulative_qty += qty
+                    cumulative = (remaining * cumulative_qty + missing_qty // 2) // missing_qty
+                    unit_costs[item_id] = (cumulative - allocated) / (scale * qty)
+                    allocated = cumulative
             else:
+                # 已知实物成本本身超过账面，无法仅填空值同时守恒。保留历史值和原有异常审计。
                 fallback = max(Decimal("0"), book_value / Decimal(physical_qty))
                 fallback_cost = float(fallback.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
                 for item_id, _ in missing_rows:
-                    unit_costs[item_id] = Decimal(str(fallback_cost))
+                    unit_costs[item_id] = fallback_cost
                 version = self._next_version(connection)
                 self._audit(
                     connection, "backfill_cost", "part", part_id,
                     {"reason": "known_cost_exceeds_book_value", "book_value": float(book_value), "known_value": float(known_value),
-                     "missing_qty": missing_qty, "fallback_cost": fallback_cost},
+                     "missing_qty": missing_qty, "fallback_cost": fallback_cost, "needs_review": True},
                     "system", version,
                 )
-            for item_id, unit_cost in unit_costs.items():
-                connection.execute(
-                    "UPDATE stock_items SET unit_cost=? WHERE id=? AND unit_cost IS NULL",
-                    (float(unit_cost), item_id),
-                )
+            connection.executemany(
+                "UPDATE stock_items SET unit_cost=? WHERE id=? AND unit_cost IS NULL",
+                [(unit_cost, item_id) for item_id, unit_cost in unit_costs.items()],
+            )
+            actual = Decimal(0)
+            for item in connection.execute("SELECT id,quantity,unit_cost FROM stock_items WHERE part_id=? AND quantity>0", (part_id,)):
+                if item["unit_cost"] is None or (item["id"] in unit_costs and item["unit_cost"] < 0):
+                    raise ConflictError(f"零件 {part_id} 回填单价异常，请人工核对")
+                actual += Decimal(str(item["unit_cost"])) * item["quantity"]
+            if remaining >= 0 and (actual * scale).to_integral_value(rounding=ROUND_HALF_UP) != book_units:
+                raise ConflictError(f"零件 {part_id} 成本回填后金额不符，请人工核对")
 
     def _insert_sample(self, connection: sqlite3.Connection, sample: tuple) -> None:
         now = utc_now()
@@ -1560,6 +1578,12 @@ class WarehouseStore:
         unit_price = row["unit_price"]
         return float(unit_price) if unit_price is not None else 0.0
 
+    @classmethod
+    def _issue_cost(cls, part: sqlite3.Row, quantity: int) -> tuple[float, float]:
+        """普通出库、损耗、盘亏和借出共用移动均价，实物明细另存原成本。"""
+        unit = cls._money6(cls._part_cost(part))
+        return unit, cls._money6(Decimal(str(unit)) * quantity)
+
     @staticmethod
     def _weighted_unit_cost(q_a: int, c_a: Any, q_b: int, c_b: Any, fallback_cost: Any = None) -> float:
         """按数量加权合并单价；某方明细单价为 NULL 时取零件当前有效均价 fallback_cost 参与加权，不直接套用另一方单价。"""
@@ -1656,7 +1680,7 @@ class WarehouseStore:
 
     def _expire_available_rows_conn(self, connection: sqlite3.Connection) -> tuple[list[int], int]:
         rows = connection.execute(
-            "SELECT * FROM stock_items WHERE status='available' AND expiry_date<>'' AND expiry_date<? ORDER BY id",
+            "SELECT * FROM stock_items WHERE quantity>0 AND status='available' AND expiry_date<>'' AND expiry_date<? ORDER BY id",
             (self._today(),),
         ).fetchall()
         merged = sum(self._change_row_status_conn(connection, row, "expired") for row in rows)
@@ -1917,7 +1941,7 @@ class WarehouseStore:
         expiry_date_filter: str | None = None, stock_item_ids: list[int] | None = None,
         exact_dimensions: bool = False,
     ) -> list[dict[str, Any]]:
-        self._refresh_expired_conn(connection)
+        # 写入口在校验快照、分配业务版本前刷新效期。扣减阶段不再产生新版本。
         placeholders = ",".join("?" * len(statuses))
         clauses = ["part_id=?", f"status IN ({placeholders})", "quantity>0"]
         params: list[Any] = [part_id, *statuses]
@@ -2163,6 +2187,8 @@ class WarehouseStore:
         avg_cost = self._money4(as_cost(payload.get("avg_cost", unit_price), "平均成本"))
         expiry_date = self._as_date(payload.get("expiry_date"), "效期")
         status = stock_status(payload.get("status"))
+        if status == "available" and expiry_date and expiry_date < self._today():
+            status = "expired"
         supplier = as_text(payload.get("supplier"), "供应商")
         location = as_text(payload.get("location"), "库位")
         note = as_text(payload.get("note"), "备注")
@@ -2194,7 +2220,7 @@ class WarehouseStore:
                 as_text(payload.get("serial_no"), "序列号"), expiry_date, status,
                 unit_cost=avg_cost,
             )
-        self._sync_part_stock_conn(connection, part_id)
+        self._sync_part_stock_only_conn(connection, part_id)
         self._audit(connection, "create", "part", part_id, {"code": code, "name": name, "stock": stock}, operator, version)
         return dict(self._get_part_row(connection, part_id))
 
@@ -2271,17 +2297,25 @@ class WarehouseStore:
 
     def _delete_part_conn(
         self, connection: sqlite3.Connection, part_id: int, operator: str = "local-user", expected_version: Any = None,
-        *, require_empty: bool = True,
     ) -> dict[str, Any]:
         row = self._get_part_row(connection, part_id)
         self._check_version(row, expected_version)
         if connection.execute("SELECT 1 FROM loans WHERE part_id=? AND status<>'returned' LIMIT 1", (part_id,)).fetchone():
             raise ConflictError("该零件尚有未归还借单，不能停用")
+        # 旧库可能已有冲突后遗留的草稿。任何一行快照失效，整单都无法再过账。
+        stale = connection.execute("""
+            SELECT DISTINCT h.id FROM count_sheets h JOIN count_lines c ON c.sheet_id=h.id
+            WHERE c.part_id=? AND h.status='draft' AND EXISTS (
+                SELECT 1 FROM count_lines l JOIN parts p ON p.id=l.part_id
+                WHERE l.sheet_id=h.id AND (p.active=0 OR l.part_version IS NULL OR l.part_version<>p.version)
+            )""", (part_id,)).fetchall()
+        for sheet in stale:
+            self._invalidate_count_sheet_conn(connection, sheet["id"], "停用前检查发现盘点快照失效", operator)
         if connection.execute("""SELECT 1 FROM count_lines c JOIN count_sheets h ON c.sheet_id=h.id
                                  WHERE c.part_id=? AND h.status='draft' LIMIT 1""", (part_id,)).fetchone():
             raise ConflictError("该零件仍在盘点中，不能停用")
-        physical = connection.execute("SELECT COALESCE(SUM(quantity),0) FROM stock_items WHERE part_id=?", (part_id,)).fetchone()[0]
-        if require_empty and physical:
+        physical = connection.execute("SELECT COALESCE(SUM(quantity),0) FROM stock_items WHERE part_id=? AND quantity>0", (part_id,)).fetchone()[0]
+        if physical:
             raise ConflictError(f"该零件仍有 {physical} 件实物库存（含隔离和过期库存），请先处理库存")
         version = self._next_version(connection)
         connection.execute(
@@ -2291,11 +2325,11 @@ class WarehouseStore:
         self._audit(connection, "delete", "part", part_id, {"code": row["code"], "name": row["name"], "stock": row["stock"], "inactive_quantity": physical}, operator, version)
         return {"id": part_id, "deleted": True, "inactive_quantity": physical, "version": version, "stock": row["stock"]}
 
-    def delete_part(self, part_id: int, operator: str = "local-user", expected_version: Any = None, *, require_empty: bool = False) -> dict[str, Any]:
-        # 旧客户端的逻辑停用保留实物并列入异常。主界面和同步删除要求全部实物清零。
+    def delete_part(self, part_id: int, operator: str = "local-user", expected_version: Any = None, *, require_empty: bool = True) -> dict[str, Any]:
+        # 保留旧关键字以兼容既有调用，任何取值都不能绕过实物检查。
         with self._write_lock, self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            return self._delete_part_conn(connection, part_id, operator, expected_version, require_empty=require_empty)
+            return self._delete_part_conn(connection, part_id, operator, expected_version)
 
     def _apply_movement(
         self,
@@ -2337,7 +2371,6 @@ class WarehouseStore:
                 expiry_date = self._as_date(expiry_date, "效期")
             if status == "available" and expiry_date and expiry_date < self._today():
                 status = "expired"
-        self._sync_part_stock_conn(connection, row["id"])
         before_phys_qty = int(connection.execute(
             "SELECT COALESCE(SUM(quantity),0) FROM stock_items WHERE part_id=?", (row["id"],)
         ).fetchone()[0] or 0)
@@ -2404,9 +2437,7 @@ class WarehouseStore:
                         raise ConflictError("冲销后明细金额将为负，请先核对后续出入库记录")
                     connection.execute("UPDATE stock_items SET unit_cost=? WHERE id=?", (float(item_value / left), stock_id))
             else:
-                current_cost = self._part_cost(row)
-                unit_cost_val = self._money4(current_cost)
-                amount_val = self._money4(Decimal(quantity) * Decimal(str(current_cost)))
+                unit_cost_val, amount_val = self._issue_cost(row, quantity)
             freight_val = 0.0
             landed_val = amount_val
         now = utc_now()
@@ -2444,6 +2475,28 @@ class WarehouseStore:
         result["items"] = movement_items
         return result
 
+    def _prepare_stock_write_conn(
+        self, connection: sqlite3.Connection, payload: dict[str, Any], part_id: int | None = None,
+    ) -> sqlite3.Row:
+        """只在写事务开头、幂等重放检查之后调用，保证效期版本先于业务版本。"""
+        self._refresh_expired_conn(connection)
+        if part_id is None:
+            part_id = payload.get("part_id")
+        if part_id in (None, ""):
+            code = as_text(payload.get("code"), "零部件编码", True)
+            part = connection.execute("SELECT * FROM parts WHERE code=? AND active=1", (code,)).fetchone()
+            if not part:
+                raise NotFoundError("零部件不存在")
+        else:
+            part = self._get_part_row(connection, part_id)
+        try:
+            self._check_version(part, payload.get("version"))
+        except ConflictError:
+            # 此时仅有过期刷新，确保冲突信息中的版本与客户端重读的版本相同。
+            connection.commit()
+            raise
+        return part
+
     def add_movement(
         self,
         part_id: int,
@@ -2467,8 +2520,7 @@ class WarehouseStore:
             replay = self._idempotent_response_conn(connection, request_id, "movement", {**payload, "part_id": part_id})
             if replay is not None:
                 return replay
-            row = self._get_part_row(connection, part_id)
-            self._check_version(row, payload.get("version"))
+            row = self._prepare_stock_write_conn(connection, payload, part_id)
             loc_row = self._resolve_location_payload_conn(connection, payload)
             version = self._next_version(connection)
             movement = self._apply_movement(
@@ -2479,7 +2531,6 @@ class WarehouseStore:
                 unit_cost=payload.get("unit_cost"), status=req_status,
                 ref_no=as_text(payload.get("ref_no"), "单号"),
             )
-            self._sync_part_stock_conn(connection, part_id)
             self._audit(
                 connection,
                 "movement",
@@ -2511,7 +2562,7 @@ class WarehouseStore:
             location=(loc_row["id"] if loc_row else None),
             movement_kind="adjustment", ref_no=as_text(payload.get("ref_no"), "单号"),
         )
-        if self._sync_part_stock_conn(connection, part_id) != new_stock:
+        if self._sync_part_stock_only_conn(connection, part_id) != new_stock:
             raise ConflictError("调整后可用库存与目标不一致，调整已取消")
         self._audit(
             connection,
@@ -2540,14 +2591,7 @@ class WarehouseStore:
             replay = self._idempotent_response_conn(connection, request_id, "transfer", payload)
             if replay is not None:
                 return replay
-            part_id = payload.get("part_id")
-            if part_id in (None, ""):
-                part_code = as_text(payload.get("code"), "零部件编码", True)
-                part = connection.execute("SELECT * FROM parts WHERE code=? AND active=1", (part_code,)).fetchone()
-            else:
-                part = self._get_part_row(connection, as_int(part_id, "part_id", 1))
-            if not part:
-                raise NotFoundError("零部件不存在")
+            part = self._prepare_stock_write_conn(connection, payload)
             if payload.get("source_location_id") not in (None, ""):
                 source = self._resolve_location_conn(connection, payload["source_location_id"], "源库位", by="id")
             else:
@@ -2570,7 +2614,6 @@ class WarehouseStore:
             if raw_ids is not None and (not isinstance(raw_ids, list) or not raw_ids):
                 raise AppError("指定的库存明细必须是非空数组")
             stock_item_ids = [as_int(v, "stock_item_id", 1) for v in raw_ids] if raw_ids else None
-            self._sync_part_stock_conn(connection, part["id"])
             # P0-1：按实际扣减的 stock_items 明细逐行原样转入，保留批次、序列号、效期、成本与状态
             consumed = self._consume_stock_items_conn(
                 connection, part["id"], quantity, source["id"], batch, serial_no,
@@ -2605,7 +2648,7 @@ class WarehouseStore:
                         (movement_cursor.lastrowid, direction, stock_id, loc_id, target["id"], item["batch"] or "",
                          item["serial_no"] or "", item["expiry_date"] or "", item["status"], item["quantity"], item["unit_cost"], item["received_at"]),
                     )
-            self._sync_part_stock_conn(connection, part["id"])
+            self._sync_part_stock_only_conn(connection, part["id"])
             self._audit(connection, "transfer", "part", part["id"], {
                 "source_location": source["code"], "target_location": target["code"], "batch": single_batch, "quantity": quantity,
                 "ref_no": as_text(payload.get("ref_no"), "单号"), "slices": consumed,
@@ -2658,6 +2701,7 @@ class WarehouseStore:
             replay = self._idempotent_response_conn(connection, request_id, "receive_batch", payload)
             if replay is not None:
                 return replay
+            self._refresh_expired_conn(connection)
             header_loc_row = self._resolve_location_payload_conn(connection, payload)
             parsed = []
             for item in lines:
@@ -2862,6 +2906,26 @@ class WarehouseStore:
         query += " ORDER BY lo.id DESC"
         return connection.execute(query, params).fetchall()
 
+    def _loan_detail_conn(self, connection: sqlite3.Connection, loan_id: int) -> dict[str, Any]:
+        rows = self._loan_rows_conn(connection, loan_id)
+        if not rows:
+            raise NotFoundError("借出单不存在")
+        loan = self._loan_dict(rows[0])
+        loan["items"] = [dict(item) for item in connection.execute(
+            "SELECT *,quantity-returned_quantity AS remaining FROM loan_items WHERE loan_id=? ORDER BY id", (loan_id,)
+        )]
+        return loan
+
+    @staticmethod
+    def _record_loan_items_conn(connection: sqlite3.Connection, movement_id: int, direction: str, items: list[dict[str, Any]]) -> None:
+        connection.executemany(
+            """INSERT INTO movement_items(movement_id,direction,loan_item_id,stock_item_id,location_id,batch,
+               serial_no,expiry_date,status,quantity,unit_cost,received_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            [(movement_id, direction, item["loan_item_id"], item["stock_item_id"], item["location_id"], item["batch"],
+              item["serial_no"], item["expiry_date"], item["status"], item["quantity"], item["unit_cost"], item["received_at"])
+             for item in items],
+        )
+
     def create_loan(self, payload: dict[str, Any], operator: str = "local-user") -> dict[str, Any]:
         """借出单：从指定库位扣减可用库存并写 loan 流水，不改变累计出库/损耗计数。"""
         quantity = as_int(payload.get("quantity"), "借出数量", 1)
@@ -2875,14 +2939,7 @@ class WarehouseStore:
             replay = self._idempotent_response_conn(connection, request_id, "create_loan", payload)
             if replay is not None:
                 return replay
-            if payload.get("part_id") not in (None, ""):
-                part = self._get_part_row(connection, as_int(payload.get("part_id"), "part_id", 1))
-            else:
-                part_code = as_text(payload.get("code"), "零部件编码", True)
-                part = connection.execute("SELECT * FROM parts WHERE code=? AND active=1", (part_code,)).fetchone()
-                if not part:
-                    raise NotFoundError("零部件不存在")
-            self._sync_part_stock_conn(connection, part["id"])
+            part = self._prepare_stock_write_conn(connection, payload)
             location = self._resolve_location_payload_conn(connection, payload)
             if location is None:
                 location = self._get_location(connection, part["location"] or "DEFAULT", False) or self._get_location(connection, "DEFAULT")
@@ -2903,44 +2960,62 @@ class WarehouseStore:
             except sqlite3.IntegrityError as exc:
                 raise AppError("借出单号已存在") from exc
             loan_id = cursor.lastrowid
+            book_unit_cost, loan_cost = self._issue_cost(part, quantity)
             for item in consumed:
-                connection.execute(
-                    """INSERT INTO loan_items(loan_id,location_id,batch,serial_no,expiry_date,status,quantity,unit_cost,received_at)
-                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                item["loan_item_id"] = connection.execute(
+                    """INSERT INTO loan_items(loan_id,location_id,batch,serial_no,expiry_date,status,quantity,unit_cost,received_at,book_unit_cost)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (loan_id, item["location_id"], item["batch"] or "", item["serial_no"] or "", item["expiry_date"] or "",
-                     item["status"], item["quantity"], item["unit_cost"], item["received_at"]),
-                )
-            # 借出与归还都按实际切片计价，留仓的异价批次不能继续沿用借出前均价。
-            loan_cost = sum((Decimal(str(i["unit_cost"])) * i["quantity"] for i in consumed), Decimal(0))
-            held = connection.execute(
-                "SELECT quantity,COALESCE(unit_cost,?) AS cost FROM stock_items WHERE part_id=? AND quantity>0",
-                (self._part_cost(part), part["id"]),
-            ).fetchall()
-            held_qty = sum(i["quantity"] for i in held)
-            held_cost = sum((Decimal(str(i["cost"])) * i["quantity"] for i in held), Decimal(0))
-            avg_cost = self._money6(held_cost / held_qty) if held_qty else self._part_cost(part)
+                     item["status"], item["quantity"], item["unit_cost"], item["received_at"], book_unit_cost),
+                ).lastrowid
             batch = self._single_dimension(consumed, "batch")
             movement_cursor = connection.execute(
                 """INSERT INTO movements(part_id,kind,quantity,reason,note,operator,request_id,version,created_at,location_id,batch,serial_no,expiry_date,unit_cost,amount,ref_no)
                    VALUES(?, 'loan', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (part["id"], quantity, f"借出：{borrower}", note, operator, request_id, version, now, location["id"], batch,
                  self._single_dimension(consumed, "serial_no"), self._single_dimension(consumed, "expiry_date"),
-                 self._money6(loan_cost / quantity), self._money6(loan_cost), ref_no),
+                  book_unit_cost, loan_cost, ref_no),
             )
-            connection.execute("UPDATE parts SET avg_cost=?,updated_at=?, updated_by=?, version=? WHERE id=?", (avg_cost, now, operator, version, part["id"]))
-            self._sync_part_stock_conn(connection, part["id"])
+            self._record_loan_items_conn(connection, movement_cursor.lastrowid, "out", consumed)
+            connection.execute("UPDATE parts SET updated_at=?, updated_by=?, version=? WHERE id=?", (now, operator, version, part["id"]))
+            self._sync_part_stock_only_conn(connection, part["id"])
             self._audit(connection, "loan", "loan", loan_id, {
                 "ref_no": ref_no, "part_code": part["code"], "quantity": quantity, "borrower": borrower,
                 "due_date": due_date, "location": location["code"], "batch": batch,
             }, operator, version)
             result = {
                 "idempotent": False,
-                "loan": self._loan_dict(self._loan_rows_conn(connection, loan_id)[0]),
+                "loan": self._loan_detail_conn(connection, loan_id),
                 "movement": dict(connection.execute("SELECT * FROM movements WHERE id=?", (movement_cursor.lastrowid,)).fetchone()),
                 "part": dict(self._get_part_row(connection, part["id"])),
             }
             self._save_idempotency_conn(connection, request_id, "create_loan", payload, result)
             return result
+
+    def _select_return_items(self, items: list[sqlite3.Row], payload: dict[str, Any]) -> tuple[list[sqlite3.Row], int]:
+        # 老客户端只传数量时沿用借出明细 ID 顺序。传入的维度必须同时命中，不能借用其他切片的余量。
+        filters = {}
+        if "loan_item_id" in payload:
+            filters["id"] = as_int(payload["loan_item_id"], "借出明细 ID", 1)
+        for key, label in (("batch", "批次"), ("serial_no", "序列号")):
+            if key in payload:
+                filters[key] = as_text(payload[key], label)
+        if "expiry_date" in payload:
+            filters["expiry_date"] = self._as_date(payload["expiry_date"], "效期")
+        matched = [item for item in items if item["quantity"] > item["returned_quantity"]
+                   and all(item[key] == value for key, value in filters.items())]
+        available = sum(item["quantity"] - item["returned_quantity"] for item in matched)
+        if not available:
+            raise ConflictError("没有符合指定条件的未还借出明细")
+        quantity = as_int(payload.get("quantity", available), "归还数量", 1)
+        if quantity > available:
+            raise ConflictError(f"归还数量不能超过匹配明细未还数量 {available}")
+        if filters and quantity < available and len({
+            (item["location_id"], item["batch"], item["serial_no"], item["expiry_date"], item["status"])
+            for item in matched
+        }) > 1:
+            raise ConflictError("指定条件仍匹配多种实物，请指定借出明细 ID 或完整实物信息")
+        return matched, quantity
 
     def return_loan(self, loan_id: int, payload: dict[str, Any] | None = None, operator: str = "local-user") -> dict[str, Any]:
         payload = payload or {}
@@ -2950,16 +3025,14 @@ class WarehouseStore:
             if not row:
                 raise NotFoundError("借出单不存在")
             if row["status"] == "returned":
-                raise AppError("该借出单已全部归还")
+                raise ConflictError("该借出单已全部归还")
             remaining = int(row["quantity"]) - int(row["returned_quantity"] or 0)
-            quantity = as_int(payload.get("quantity", remaining), "归还数量", 1)
-            if quantity > remaining:
-                raise AppError(f"归还数量不能超过未还数量 {remaining}")
+            self._refresh_expired_conn(connection)
             part = self._get_part_row(connection, row["part_id"])
             requested_location = self._resolve_location_payload_conn(connection, payload)
             before_qty = connection.execute("SELECT COALESCE(SUM(quantity),0) FROM stock_items WHERE part_id=?", (part["id"],)).fetchone()[0]
             loan_items = connection.execute(
-                "SELECT * FROM loan_items WHERE loan_id=? AND returned_quantity<quantity ORDER BY id", (loan_id,)
+                "SELECT * FROM loan_items WHERE loan_id=? ORDER BY id", (loan_id,)
             ).fetchall()
             if not loan_items:
                 # 旧借出单缺少实际库存切片，未知实物只能进入隔离库存等待核对。
@@ -2972,8 +3045,10 @@ class WarehouseStore:
                 loan_items = connection.execute(
                     "SELECT * FROM loan_items WHERE loan_id=? AND returned_quantity<quantity ORDER BY id", (loan_id,)
                 ).fetchall()
-            if sum(int(item["quantity"]) - int(item["returned_quantity"]) for item in loan_items) != remaining:
+            if (any(item["returned_quantity"] > item["quantity"] for item in loan_items)
+                    or sum(item["quantity"] - item["returned_quantity"] for item in loan_items) != remaining):
                 raise ConflictError("借出明细与未还数量不一致，已拒绝归还以避免追溯丢失")
+            loan_items, quantity = self._select_return_items(loan_items, payload)
             now = utc_now()
             version = self._next_version(connection)
             to_add: list[dict[str, Any]] = []
@@ -2983,19 +3058,21 @@ class WarehouseStore:
                     break
                 available = int(item["quantity"]) - int(item["returned_quantity"])
                 take = min(left, available)
-                if take <= 0:
-                    continue
                 expiry = item["expiry_date"] or ""
-                status = "expired" if expiry and expiry < self._today() else item["status"]
+                status = item["status"]
                 if not self._valid_expiry(expiry):
                     status = "quarantine"
+                elif status == "available" and expiry and expiry < self._today():
+                    status = "expired"
                 location_id = requested_location["id"] if requested_location else item["location_id"]
-                self._add_stock_item_conn(
+                restored = self._add_stock_item_conn(
                     connection, part["id"], location_id, take, item["batch"] or "", item["serial_no"] or "",
                     expiry, status, received_at=item["received_at"] or now, unit_cost=item["unit_cost"],
                 )
                 connection.execute("UPDATE loan_items SET returned_quantity=returned_quantity+? WHERE id=?", (take, item["id"]))
                 to_add.append({
+                    "loan_item_id": item["id"], "stock_item_id": restored["id"],
+                    "book_unit_cost": item["book_unit_cost"] if item["book_unit_cost"] is not None else item["unit_cost"],
                     "location_id": location_id, "batch": item["batch"] or "", "serial_no": item["serial_no"] or "",
                     "expiry_date": expiry, "status": status, "quantity": take,
                     "unit_cost": float(item["unit_cost"] or 0), "received_at": item["received_at"] or now,
@@ -3003,7 +3080,7 @@ class WarehouseStore:
                 left -= take
             returned_total = int(row["returned_quantity"] or 0) + quantity
             loan_status = "returned" if returned_total >= int(row["quantity"]) else "partial"
-            total_cost = sum((Decimal(str(item["unit_cost"])) * item["quantity"] for item in to_add), Decimal(0))
+            total_cost = sum((Decimal(str(item["book_unit_cost"])) * item["quantity"] for item in to_add), Decimal(0))
             unit_cost = self._money6(total_cost / Decimal(quantity))
             avg_cost = self._money6((Decimal(str(self._part_cost(part))) * before_qty + total_cost) / (before_qty + quantity))
             connection.execute("UPDATE parts SET avg_cost=? WHERE id=?", (avg_cost, part["id"]))
@@ -3015,22 +3092,16 @@ class WarehouseStore:
                  self._single_dimension(to_add, "batch"), self._single_dimension(to_add, "serial_no"),
                  self._single_dimension(to_add, "expiry_date"), unit_cost, self._money6(total_cost), row["ref_no"]),
             )
-            for item in to_add:
-                connection.execute(
-                    """INSERT INTO movement_items(movement_id,direction,location_id,batch,serial_no,expiry_date,status,quantity,unit_cost,received_at)
-                       VALUES(?,'in',?,?,?,?,?,?,?,?)""",
-                    (movement_cursor.lastrowid, item["location_id"], item["batch"], item["serial_no"], item["expiry_date"],
-                     item["status"], item["quantity"], item["unit_cost"], item["received_at"]),
-                )
+            self._record_loan_items_conn(connection, movement_cursor.lastrowid, "in", to_add)
             connection.execute("UPDATE loans SET returned_quantity=?, status=?, updated_at=? WHERE id=?", (returned_total, loan_status, now, loan_id))
             connection.execute("UPDATE parts SET updated_at=?, updated_by=?, version=? WHERE id=?", (now, operator, version, part["id"]))
-            self._sync_part_stock_conn(connection, part["id"])
+            self._sync_part_stock_only_conn(connection, part["id"])
             self._audit(connection, "return", "loan", loan_id, {
                 "ref_no": row["ref_no"], "part_code": part["code"], "quantity": quantity, "remaining": remaining - quantity,
                 "status": loan_status, "location": requested_location["code"] if requested_location else "original",
                 "borrower": row["borrower"], "items": to_add,
             }, operator, version)
-            return {"loan": self._loan_dict(self._loan_rows_conn(connection, loan_id)[0]), "part": dict(self._get_part_row(connection, part["id"])), "items": to_add}
+            return {"loan": self._loan_detail_conn(connection, loan_id), "part": dict(self._get_part_row(connection, part["id"])), "items": to_add}
 
     def list_loans(self, status: str = "", overdue_only: bool = False) -> list[dict[str, Any]]:
         with self.connect() as connection:
@@ -3043,10 +3114,7 @@ class WarehouseStore:
 
     def get_loan(self, loan_id: int) -> dict[str, Any]:
         with self.connect() as connection:
-            rows = self._loan_rows_conn(connection, loan_id)
-            if not rows:
-                raise NotFoundError("借出单不存在")
-            return self._loan_dict(rows[0])
+            return self._loan_detail_conn(connection, loan_id)
 
     # ------------------------------------------------------------------
     # v5.1 补货建议 + 看板（周转率 / 库龄）
@@ -3426,18 +3494,19 @@ class WarehouseStore:
     def post_count_sheet(self, sheet_id: int, payload: dict[str, Any] | None = None, operator: str = "local-user") -> dict[str, Any]:
         with self._write_lock, self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            conflict = self._post_count_sheet_conn(connection, sheet_id, payload or {}, operator)
-            if not conflict:
-                return self._count_sheet_dict(connection, sheet_id)
-        # 版本冲突前只做了过期刷新，须将其提交，盘点单保持草稿。
-        raise ConflictError(conflict)
+            self._post_count_sheet_conn(connection, sheet_id, payload or {}, operator)
+            return self._count_sheet_dict(connection, sheet_id)
 
-    def _post_count_sheet_conn(self, connection: sqlite3.Connection, sheet_id: int, payload: dict[str, Any], operator: str) -> str | None:
+    def _invalidate_count_sheet_conn(self, connection: sqlite3.Connection, sheet_id: int, reason: str, operator: str) -> None:
+        connection.execute("UPDATE count_sheets SET status='needs_recount' WHERE id=? AND status='draft'", (sheet_id,))
+        self._audit(connection, "needs_recount", "count_sheet", sheet_id, {"reason": reason}, operator, self._next_version(connection))
+
+    def _post_count_sheet_conn(self, connection: sqlite3.Connection, sheet_id: int, payload: dict[str, Any], operator: str) -> None:
         sheet = connection.execute("SELECT * FROM count_sheets WHERE id=?", (sheet_id,)).fetchone()
         if not sheet:
             raise NotFoundError("盘点单不存在")
         if sheet["status"] == "needs_recount":
-            raise ConflictError("该盘点单为旧版迁移草稿，缺少盘点时点库存快照，已标记需重新盘点（needs_recount）；请重新创建盘点单")
+            raise ConflictError("该盘点单快照已失效，需重新盘点（needs_recount），请重新创建盘点单")
         if sheet["status"] != "draft":
             raise AppError("只有草稿盘点单可以过账")
         # 同一事务内先刷新过期状态（同步 stock/version 并做成本加权合并），再读取当前版本比对快照
@@ -3458,7 +3527,10 @@ class WarehouseStore:
                 )
                 break
         if conflict_message:
-            return conflict_message
+            # 两入口均在写入第一条实盘结果之前结束事务，只提交过期刷新、失效状态与审计。
+            self._invalidate_count_sheet_conn(connection, sheet_id, conflict_message, operator)
+            connection.commit()
+            raise ConflictError(conflict_message)
         version = self._next_version(connection)
         posted = 0
         for line in lines:
@@ -3483,7 +3555,6 @@ class WarehouseStore:
             )
         connection.execute("UPDATE count_sheets SET status='posted',posted_at=? WHERE id=?", (utc_now(), sheet_id))
         self._audit(connection, "adjust", "count_sheet", sheet_id, {"ref_no": sheet["ref_no"], "lines": len(lines), "changed": posted}, operator, version)
-        return None
 
     def reverse_count_sheet(self, sheet_id: int, operator: str = "local-user") -> dict[str, Any]:
         with self._write_lock, self.connect() as connection:
@@ -3493,6 +3564,7 @@ class WarehouseStore:
                 raise NotFoundError("盘点单不存在")
             if sheet["status"] != "posted":
                 raise AppError("只有已过账盘点单可以冲销")
+            self._refresh_expired_conn(connection)
             version = self._next_version(connection)
             lines = connection.execute("SELECT * FROM count_lines WHERE sheet_id=?", (sheet_id,)).fetchall()
             for line in lines:
@@ -3615,16 +3687,14 @@ class WarehouseStore:
             if not sheet:
                 raise NotFoundError("盘点单不存在")
             if sheet["status"] == "needs_recount":
-                raise ConflictError("旧版迁移草稿缺少有效盘点快照，已标记需重新盘点，不能生成调整单")
+                raise ConflictError("该盘点单快照已失效，需重新盘点，不能生成调整单")
             if sheet["status"] == "reversed":
                 raise AppError("已冲销的盘点单不能生成调整单")
             existing = connection.execute("SELECT * FROM count_adjustments WHERE sheet_id=? ORDER BY id DESC LIMIT 1", (sheet_id,)).fetchone()
             if existing and sheet["status"] == "posted":
                 return self._count_variance_conn(connection, sheet_id)
             if sheet["status"] == "draft":
-                conflict = self._post_count_sheet_conn(connection, sheet_id, payload, operator)
-                if conflict:
-                    raise ConflictError(conflict)
+                self._post_count_sheet_conn(connection, sheet_id, payload, operator)
             variance = self._count_variance_conn(connection, sheet_id)
             totals = variance["totals"]
             if totals["difference_lines"] == 0:
@@ -4073,6 +4143,9 @@ class WarehouseStore:
             "spec": ["spec", "规格", "型号"],
             "warehouse": ["warehouse", "仓库"],
             "batch": ["batch", "批次"],
+            "serial_no": ["serial_no", "serial_number", "序列号"],
+            "status": ["status", "stock_status", "库存状态", "状态"],
+            "expiry_date": ["expiry_date", "expiry", "expiration_date", "效期", "到期日", "到期日期", "有效期", "有效期至"],
             "stock": ["stock", "库存", "数量", "件数"],
             "safe_stock": ["safe_stock", "安全库存"],
             "min_stock": ["min_stock", "最低库存", "最小库存"],
@@ -4206,12 +4279,14 @@ class WarehouseStore:
         """
         created = updated = adjusted = initial = duplicates = 0
         errors: list[dict[str, Any]] = []
+        warnings: list[dict[str, Any]] = []
         meta_fields = ("name", "spec", "warehouse", "batch", "safe_stock", "min_stock", "unit", "unit_price", "avg_cost", "supplier", "location", "note", "version")
         with self._write_lock, self.connect() as connection:
             attr_fields = self._attr_fields_conn(connection)
             tpl_row = connection.execute("SELECT updated_at FROM attr_template WHERE id=1").fetchone()
             template_version = (tpl_row["updated_at"] if tpl_row else "") or ""
             rows, errors = self._parse_csv_rows(text, attr_fields, template_version)
+            total = len(rows) + len(errors)
 
             # 文件内同编码重复：完全一致可去重，不一致列出双方行号并整组拒绝（不写入）
             by_code: dict[str, list[dict[str, Any]]] = {}
@@ -4242,6 +4317,8 @@ class WarehouseStore:
 
             connection.execute("BEGIN IMMEDIATE")
             try:
+                if apply_stock:
+                    self._refresh_expired_conn(connection)
                 for row in rows:
                     index = row["_line"]
                     end_line = row["_line_end"]
@@ -4254,9 +4331,17 @@ class WarehouseStore:
                         stock_value = None
                         if row.get("stock", "") != "":
                             stock_value = as_strict_int(row["stock"], "库存", 0)
+                        dimensions = [key for key in ("status", "expiry_date", "serial_no") if row.get(key)]
+                        if dimensions:
+                            stock_status(row.get("status"))
+                            self._as_date(row.get("expiry_date"), "效期")
                         custom_columns_present = any(isinstance(key, str) and key.startswith("custom:") for key in row)
                         custom_values = {key[7:]: value for key, value in row.items() if isinstance(key, str) and key.startswith("custom:") and value != ""}
                         current_row = connection.execute("SELECT * FROM parts WHERE code=? AND active=1", (code,)).fetchone()
+                        if dimensions and apply_stock and current_row is not None:
+                            raise AppError("已有零件不能按库存总数调整状态、效期或序列号，请使用明细入库或盘点")
+                        if dimensions and apply_stock and not stock_value:
+                            raise AppError("指定状态、效期或序列号时须提供正数期初库存")
                         if current_row is None:
                             payload = {key: value for key, value in row.items() if isinstance(key, str) and not key.startswith("_") and value != "" and key not in ("version", "stock") and not key.startswith("custom:")}
                             if custom_columns_present:
@@ -4272,7 +4357,6 @@ class WarehouseStore:
                             if custom_columns_present:
                                 metadata["custom_fields"] = custom_values
                             changed = self._update_part_conn(connection, current_row["id"], metadata, operator)
-                            updated += 1
                             if apply_stock and stock_value is not None and stock_value != changed["stock"]:
                                 self._adjust_stock_conn(
                                     connection,
@@ -4281,6 +4365,10 @@ class WarehouseStore:
                                     operator,
                                 )
                                 adjusted += 1
+                            updated += 1
+                        if dimensions and not apply_stock:
+                            warnings.append({"line": index, "line_end": end_line, "code": code,
+                                             "message": "仅资料模式未导入库存状态、效期或序列号"})
                         connection.execute("RELEASE SAVEPOINT row_import")
                     except AppError as exc:
                         connection.execute("ROLLBACK TO SAVEPOINT row_import")
@@ -4292,7 +4380,7 @@ class WarehouseStore:
                 raise
             errors.sort(key=lambda item: item.get("line", 0))
         return {"created": created, "updated": updated, "adjusted": adjusted, "initial": initial, "duplicates": duplicates,
-                "errors": errors, "total": len(rows) + len(errors), "apply_stock": bool(apply_stock)}
+                "errors": errors, "warnings": warnings, "total": total, "apply_stock": bool(apply_stock)}
 
     def backup_bytes(self) -> bytes:
         with self.connect() as connection:
@@ -4812,17 +4900,16 @@ class WarehouseHandler(BaseHTTPRequestHandler):
 
     # -- DELETE ---------------------------------------------------------
     def do_DELETE(self) -> None:
-        path, segments, _ = self.route()
+        path, segments, query = self.route()
         try:
             if len(segments) == 3 and segments[0] == "api" and segments[1] == "parts":
                 self.require_auth()
-                _, _, query = self.route()
                 expected_version = (query.get("version") or [None])[0]
                 if expected_version in (None, ""):
                     if_match = (self.headers.get("If-Match") or "").strip().strip('"')
                     expected_version = if_match or None
                 self.send_json(self.store.delete_part(
-                    as_int(segments[2], "part_id", 1), self.operator(), expected_version, require_empty="require_empty" in query,
+                    as_int(segments[2], "part_id", 1), self.operator(), expected_version,
                 ))
                 return
             if len(segments) == 4 and segments[0] == "api" and segments[1] == "external" and segments[2] == "sources":

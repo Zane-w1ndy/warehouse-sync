@@ -92,7 +92,11 @@ class PlusReviewTests(unittest.TestCase):
         self.assertEqual((last['loan']['status'], last['part']['stock']), ('returned', 2))
         self.assertEqual(self.inventory(part), [('B', 'S', '2030-01-01', 'expired', 1, 10),
                                                 ('C', 'T', '2031-01-01', 'available', 2, 30)])
-        self.assertEqual(self.query("SELECT amount FROM movements WHERE kind='return' ORDER BY id"), [(40,), (30,)])
+        # 实物成本仍为 40、30，账面金额按借出时的移动均价分两次转回。
+        self.assertEqual(self.query("""SELECT SUM(i.quantity*i.unit_cost) FROM movement_items i
+                                       JOIN movements m ON m.id=i.movement_id WHERE m.kind='return'
+                                       GROUP BY m.id ORDER BY m.id"""), [(40,), (30,)])
+        self.assertEqual(self.query("SELECT amount FROM movements WHERE kind='return' ORDER BY id"), [(46.666666,), (23.333333,)])
 
     def test_legacy_loan_quarantine(self):
         part = self.part(stock=1, batch='B', serial_no='S', expiry_date='2030-01-01')
@@ -145,7 +149,10 @@ class PlusReviewTests(unittest.TestCase):
     def test_inactive_stock_count_and_alert(self):
         part = self.part(stock=2)
         active = self.part('B', stock=1)
-        self.assertEqual(self.store.delete_part(part)['inactive_quantity'], 2)
+        self.reject(self.store.delete_part, part, status=409)
+        # 历史停用实物只能由旧库产生，当前删除入口已禁止该状态。
+        self.query('UPDATE parts SET active=0 WHERE id=?', part)
+        self.assertEqual(self.query('SELECT stock FROM parts WHERE active=0 AND id=?', part), [(2,)])
         self.restart()
         self.assertEqual([row['part_id'] for row in self.store.create_count_sheet({})['lines']], [active])
         self.assertEqual([row['part_id'] for row in self.store.stock_distribution()], [active])
@@ -504,9 +511,11 @@ class PlusReviewTests(unittest.TestCase):
         part = self.part(stock=1, batch='B', serial_no='S', expiry_date='2030-01-01')
         self.move(part, 1, batch='C', unit_cost=30)
         result = self.store.create_loan(dict(part_id=part, quantity=1, borrower='甲', batch='B'))
-        self.assertEqual(result['part']['avg_cost'], 30)
+        self.assertEqual(result['part']['avg_cost'], 20)
+        self.assertEqual(self.query('SELECT unit_cost FROM stock_items WHERE quantity>0'), [(30,)])
         move = result['movement']
-        self.assertEqual((move['batch'], move['serial_no'], move['expiry_date'], move['amount']), ('B', 'S', '2030-01-01', 10))
+        self.assertEqual((move['batch'], move['serial_no'], move['expiry_date'], move['amount']), ('B', 'S', '2030-01-01', 20))
+        self.assertEqual(self.query('SELECT unit_cost,book_unit_cost FROM loan_items'), [(10, 20)])
         returned = self.store.return_loan(result['loan']['id'])['part']
         self.assertEqual((returned['stock'], returned['avg_cost']), (2, 20))
         self.assertEqual(self.query('SELECT SUM(quantity*unit_cost) FROM stock_items'), [(40,)])

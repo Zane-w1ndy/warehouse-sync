@@ -21,7 +21,7 @@ const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
 const number = (value) => Number(value || 0).toLocaleString('zh-CN');
 const money = (value) => '¥' + Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入', transfer: '库存调拨', reverse: '盘点冲销', inbound: '批量入库', loan: '借出登记', return: '归还登记', adjustment: '盘点调整单', template: '属性模板', expire: '效期状态刷新', reconcile: '库存对账修复', release: '隔离放行/状态转换' };
+const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', needs_recount: '盘点快照失效', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入', transfer: '库存调拨', reverse: '盘点冲销', inbound: '批量入库', loan: '借出登记', return: '归还登记', adjustment: '盘点调整单', template: '属性模板', expire: '效期状态刷新', reconcile: '库存对账修复', release: '隔离放行/状态转换' };
 const KIND_LABELS = { inbound: '入库', outbound: '出库', loss: '损耗' };
 const REASONS = {
   inbound: ['采购入库', '退货入库', '其他'],
@@ -37,7 +37,9 @@ async function api(path, options = {}) {
   try { data = await response.json(); } catch (error) { data = { error: '服务返回了无效数据' }; }
   if (!response.ok) {
     if (response.status === 401 && !path.startsWith('/api/auth/')) openAuthModal();
-    throw new Error(data.error || `请求失败 ${response.status}`);
+    const error = new Error(data.error || `请求失败 ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -176,7 +178,13 @@ async function loadTransfers() {
 async function loadCounts() {
   try {
     const data = await api('/api/counts');
-    $('#count-list').innerHTML = data.items?.length ? data.items.map((item) => `<div class="data-row"><div><b>${esc(item.ref_no)}</b><small>${esc(item.scope)} · ${esc(item.status)} · 快照版本 ${item.snapshot_version}</small></div><span>${item.status === 'draft' ? `<button class="button button-primary" data-count-post="${item.id}">录入并过账</button>` : item.status === 'posted' ? `<button class="button button-ghost" data-count-reverse="${item.id}">冲销</button>` : esc(item.posted_at || item.snapshot_at)}</span></div>`).join('') : '<div class="empty-state">暂无盘点单</div>';
+    const labels = { draft: '草稿', needs_recount: '需重新盘点', posted: '已过账', reversed: '已冲销' };
+    $('#count-list').innerHTML = data.items?.length ? data.items.map((item) => {
+      const action = item.status === 'draft' ? `<button class="button button-primary" data-count-post="${item.id}">录入并过账</button>`
+        : item.status === 'posted' ? `<button class="button button-ghost" data-count-reverse="${item.id}">冲销</button>`
+        : esc(item.posted_at || item.snapshot_at);
+      return `<div class="data-row"><div><b>${esc(item.ref_no)}</b><small>${esc(item.scope)} · ${esc(labels[item.status] || item.status)} · 快照版本 ${item.snapshot_version}</small></div><span>${action}</span></div>`;
+    }).join('') : '<div class="empty-state">暂无盘点单</div>';
   } catch (error) { renderLoadError('#count-list', error.message); }
 }
 async function loadReports(days = 7) {
@@ -274,6 +282,7 @@ function summarizeAudit(item) {
     return `${KIND_LABELS[payload.kind] || payload.kind} ${payload.quantity} 件${payload.reason ? '（' + payload.reason + '）' : ''}${note}`;
   }
   if (item.action === 'adjust') return `库存 ${payload.before} → ${payload.after}（${payload.reason || '盘点'}）`;
+  if (item.action === 'needs_recount') return payload.reason || '请重新创建盘点单';
   if (item.action === 'create') return `${payload.code || ''} ${payload.name || ''}`.trim() || `#${item.entity_id || ''}`;
   if (item.action === 'update') return `${payload.name || payload.code || ''}`.trim() || `零件 #${item.entity_id || ''}`;
   if (item.action === 'delete') return `${payload.code || ''} ${payload.name || ''}`.trim();
@@ -538,6 +547,7 @@ async function handleImportFile(event) {
     const text = await file.text();
     const result = await api('/api/import/parts', { method: 'POST', body: JSON.stringify({ csv: text, apply_stock: applyStock }) });
     let message = `导入完成：新增 ${result.created} 条` + (result.initial ? `（其中期初库存 ${result.initial} 条）` : '') + `，更新 ${result.updated} 条` + (result.adjusted ? `，盘点调整 ${result.adjusted} 条` : '') + (result.duplicates ? `，重复行去重 ${result.duplicates} 条` : '') + (applyStock ? '' : '，仅资料模式未改动库存');
+    if (result.warnings?.length) message += `，${result.warnings.length} 行提示（第 ${result.warnings[0].line} 行：${result.warnings[0].message}）`;
     if (result.errors.length) message += `，失败/跳过 ${result.errors.length} 条（第 ${result.errors[0].line} 行：${result.errors[0].message}）`;
     showToast(message, result.errors.length > 0);
     await loadDashboard();
@@ -803,7 +813,28 @@ document.addEventListener('click', async (event) => {
   if (closeButton) closeModal(closeButton.closest('.modal'));
   if (unwatch) { try { await api(`/api/watch-list/${unwatch.dataset.unwatch}`, { method: 'DELETE' }); await loadAlerts(); } catch (error) { showToast(error.message, true); } }
   if (watch) { try { await api('/api/watch-list', { method: 'POST', body: JSON.stringify({ part_id: Number(watch.dataset.watch) }) }); showToast('已加入关注清单'); await loadAlerts(); } catch (error) { showToast(error.message, true); } }
-  if (postCount) { try { const sheet = await api(`/api/counts/${postCount.dataset.countPost}`); const lines = []; for (const line of sheet.lines || []) { const value = prompt(`${line.code} ${line.name}，账面 ${line.book_quantity}，请输入实盘数量`, line.book_quantity); if (value === null) return; lines.push({ line_id: line.id, counted_quantity: Number(value) }); } await api(`/api/counts/${sheet.id}/post`, { method: 'POST', body: JSON.stringify({ lines }) }); showToast('盘点单已过账'); await loadDashboard(); await loadCounts(); } catch (error) { showToast(error.message, true); } }
+  if (postCount) {
+    try {
+      const sheet = await api(`/api/counts/${postCount.dataset.countPost}`);
+      if (sheet.status !== 'draft') {
+        await loadCounts();
+        return showToast('盘点单状态已变化，请查看最新盘点列表', true);
+      }
+      const lines = [];
+      for (const line of sheet.lines || []) {
+        const detail = [line.location_code, line.batch, line.serial_no, line.expiry_date, line.status].filter(Boolean).join(' · ');
+        const value = prompt(`${line.code} ${line.name}（${detail}），账面 ${line.book_quantity}，请输入实盘数量`, line.book_quantity);
+        if (value === null) return;
+        lines.push({ line_id: line.id, counted_quantity: Number(value) });
+      }
+      await api(`/api/counts/${sheet.id}/post`, { method: 'POST', body: JSON.stringify({ lines }) });
+      showToast('盘点单已过账');
+      await Promise.all([loadDashboard(), loadCounts()]);
+    } catch (error) {
+      if (error.status === 409) await Promise.allSettled([loadDashboard(), loadCounts()]);
+      showToast(error.message, true);
+    }
+  }
   if (reverseCount && confirm('确定冲销这张盘点单吗？原盘点差异会生成反向流水。')) { try { await api(`/api/counts/${reverseCount.dataset.countReverse}/reverse`, { method: 'POST', body: '{}' }); showToast('盘点单已冲销'); await loadDashboard(); await loadCounts(); } catch (error) { showToast(error.message, true); } }
   if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);

@@ -169,12 +169,12 @@ class R4FixesTests(unittest.TestCase):
         with self.assertRaises(ConflictError) as ctx:
             self.store.post_count_sheet(sheet["id"], {"lines": [{"line_id": line["id"], "counted_quantity": 10}]})
         self.assertEqual(ctx.exception.status, 409)
-        # 过期刷新已在同一事务提交：明细已转 expired、可用库存合计已归零，盘点单仍为草稿未过账
+        # 过期刷新已在同一事务提交，失效草稿保留快照，标记需重盘。
         status_now = self.rows_sql("SELECT status FROM stock_items WHERE part_id=?", (part["id"],))[0]["status"]
         self.assertEqual(status_now, "expired")
         part_after = self.rows_sql("SELECT stock FROM parts WHERE id=?", (part["id"],))[0]
         self.assertEqual(part_after["stock"], 0)
-        self.assertEqual(self.store.get_count_sheet(sheet["id"])["status"], "draft")
+        self.assertEqual(self.store.get_count_sheet(sheet["id"])["status"], "needs_recount")
 
     # 5. 全部实物在库统一移动加权均价，隔离入库/释放/普通出库全程总成本守恒
     def test_r4_5_unified_moving_average_with_quarantine(self):

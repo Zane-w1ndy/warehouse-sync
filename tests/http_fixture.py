@@ -1,7 +1,19 @@
-"""优先真实回环 HTTP。Windows 拒绝本机连接时，用同一服务对象处理完整 HTTP 字节流。"""
+"""优先真实回环 HTTP。发布验证可设 WAREHOUSE_REQUIRE_TCP=1 禁止降级。"""
+import atexit
 import io
+import os
+import sys
 import warnings
 from http.client import HTTPConnection
+
+
+_connections = {"tcp": 0, "fallback": 0}
+
+
+@atexit.register
+def _report_connections():
+    if any(_connections.values()):
+        print(f"HTTP fixture: TCP={_connections['tcp']}, fallback={_connections['fallback']}", file=sys.stderr)
 
 
 class _Stream:
@@ -38,8 +50,11 @@ def http_connection(server):
     try:
         client.connect()
     except PermissionError as exc:
-        if getattr(exc, "winerror", None) != 10013:
+        if getattr(exc, "winerror", None) != 10013 or os.environ.get("WAREHOUSE_REQUIRE_TCP") == "1":
             raise
         warnings.warn("WinError 10013，使用进程内 HTTP 字节流，未验证 TCP 连接", RuntimeWarning)
         client.sock = _LocalRequest(server)
+        _connections["fallback"] += 1
+    else:
+        _connections["tcp"] += 1
     return client

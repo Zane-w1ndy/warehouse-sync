@@ -73,10 +73,12 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(imported["unit_price"], 3.5)
         backup = self.store.backup_bytes()
         self.assertTrue(backup.startswith(b"SQLite format 3\x00"))
+        self.assertEqual(self.store.adjust_stock(imported["id"], {"stock": 0})["delta"], -7)
         self.store.delete_part(imported["id"])
         self.assertFalse([item for item in self.store.list_parts() if item["code"] == "IMP-1"])
         self.store.restore_from_bytes(backup)
         self.assertTrue([item for item in self.store.list_parts() if item["code"] == "IMP-1"])
+        self.assertEqual(next(item["stock"] for item in self.store.list_parts() if item["code"] == "IMP-1"), 7)
         from server import qr_svg, _qr_matrix
         svg = qr_svg("http://192.168.1.36:8765/")
         self.assertTrue(svg.startswith("<svg"))
@@ -146,7 +148,8 @@ class StoreTests(unittest.TestCase):
     def test_delete_requires_current_version(self):
         from server import ConflictError
         part = self.store.list_parts()[0]
-        moved = self.store.adjust_stock(part["id"], {"stock": part["stock"] + 1, "version": part["version"], "reason": "调整"})
+        moved = self.store.adjust_stock(part["id"], {"stock": 0, "version": part["version"], "reason": "清零"})
+        self.assertEqual(moved["part"]["stock"], 0)
         with self.assertRaises(ConflictError):
             self.store.delete_part(part["id"], "tester", part["version"])
         deleted = self.store.delete_part(part["id"], "tester", moved["part"]["version"])
@@ -235,6 +238,11 @@ class HttpTests(unittest.TestCase):
         status, deleted = self.request("DELETE", f"/api/parts/{part['id']}?version={part['version']}")
         self.assertEqual(status, 409)
         status, deleted = self.request("DELETE", f"/api/parts/{part['id']}?version={latest_version}")
+        self.assertEqual(status, 409)
+        self.assertIn("实物库存", deleted["error"])
+        status, cleared = self.request("POST", f"/api/parts/{part['id']}/adjust", {"stock": 0, "version": latest_version})
+        self.assertEqual(status, 200)
+        status, deleted = self.request("DELETE", f"/api/parts/{part['id']}?version={cleared['part']['version']}")
         self.assertEqual(status, 200)
         self.assertTrue(deleted["deleted"])
 
@@ -286,6 +294,7 @@ class AuthHttpTests(unittest.TestCase):
         self.assertTrue(backup.startswith(b"SQLite format 3\x00"))
         status, _ = self.request("DELETE", f"/api/parts/{created['id']}")
         self.assertEqual(status, 401)
+        self.assertEqual(self.server.warehouse_store.adjust_stock(created["id"], {"stock": 0})["delta"], -3)
         status, _ = self.request("DELETE", f"/api/parts/{created['id']}", headers={"X-Auth-Token": token})
         self.assertEqual(status, 200)
         status, audit = self.request("GET", "/api/audit?limit=20&action=delete")
