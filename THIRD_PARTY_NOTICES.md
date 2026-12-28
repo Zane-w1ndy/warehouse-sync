@@ -24,3 +24,9 @@
 - InvenTree（MIT License）仅借鉴呆滞库存与库存流转分析的概念，未复制代码。
 - GreaterWMS（Apache License 2.0）仅借鉴超储与周转看板的概念，未复制代码。
 - 本版本沿用原有依赖，没有新增第三方运行时依赖。
+
+## v5.10.0 设计参考
+
+- InvenTree（MIT License）仅借鉴库龄、库存持有与借出管理的概念，未复制代码。
+- GreaterWMS（Apache License 2.0）仅借鉴库龄与资金占用看板的概念，未复制代码。
+- 本版本没有新增第三方运行时依赖。

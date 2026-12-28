@@ -24,12 +24,18 @@ const state = {
   slowMovingReport: null,
   slowMovingQuery: null,
   stockFlowQuery: null,
+  downloadRequestIds: {},
+  agingRequestId: 0,
+  outstandingRequestId: 0,
+  agingQuery: null,
+  outstandingQuery: null,
   fefoRequestId: 0,
 };
 const SYNC_INTERVAL_MS = 2000;
 const $ = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[char]));
-const number = (value) => Number(value || 0).toLocaleString('zh-CN');
+const number = (value) => typeof value === 'string' && /^-?[0-9]+$/.test(value)
+  ? BigInt(value).toLocaleString('zh-CN') : Number(value || 0).toLocaleString('zh-CN');
 const money = (value) => '¥' + Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const ACTION_LABELS = { create: '新增零部件', update: '更新零部件', delete: '删除零部件', movement: '登记库存变更', adjust: '盘点调整', needs_recount: '盘点快照失效', restore: '恢复备份', import: '导入 CSV', external_sync: '外部数据库导入', transfer: '库存调拨', reverse: '盘点冲销', inbound: '批量入库', loan: '借出登记', return: '归还登记', adjustment: '盘点调整单', template: '属性模板', expire: '效期状态刷新', reconcile: '库存对账修复', release: '隔离放行/状态转换' };
 const KIND_LABELS = { inbound: '入库', outbound: '出库', loss: '损耗' };
@@ -117,6 +123,7 @@ async function loadDashboard() {
   // 手动刷新和自动同步共用序号，迟到响应不能写状态或触发附属看板刷新。
   if (requestId !== state.dashboardRequestId) return;
   const dataChanged = state.version !== data.version || state.epoch !== (data.epoch || '');
+  if (dataChanged && typeof invalidateInventoryPanels === 'function') invalidateInventoryPanels();
   const summary = data.summary;
   state.summary = summary;
   state.parts = data.parts;
@@ -419,17 +426,33 @@ function clearAnalysis(kind) {
   $(slow ? '#slow-content' : '#flow-content').innerHTML = '<div class="empty-state">参数已更改，请重新查询</div>';
 }
 
+function invalidateInventoryPanels() {
+  ++state.utilizationRequestId;
+  clearAnalysis('slow');
+  clearAnalysis('flow');
+  const content = $('#utilization-content');
+  if (content) content.innerHTML = '<div class="empty-state">库存已变化，请刷新库位利用率</div>';
+  const download = $('#export-utilization');
+  if (download) download.disabled = true;
+  if (typeof clearV510Analysis === 'function') {
+    clearV510Analysis('aging');
+    clearV510Analysis('outstanding');
+  }
+}
+
 function renderSlowMoving() {
   const report = state.slowMovingReport;
   if (!report) return;
-  const labels = {dead: '呆滞', slow: '缓慢', overstock: '超储', normal: '正常'};
+  const labels = {dead: '呆滞', slow: '缓慢', overstock: '超储', normal: '正常', unresolved: '历史不完整'};
   const category = $('#slow-category').value;
   const rows = report.items.filter(item => !category || item.category === category).map(item =>
     '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + esc(item.batch || '—') +
     '</td><td>' + esc(labels[item.category] || item.category) + '</td><td>' + (item.idle_days === null ? '未知' : number(item.idle_days)) +
     '</td><td>' + esc(item.last_outbound_date || '—') + '<small>' + esc(item.basis) + '</small></td><td>' + number(item.quantity) +
-    '</td><td>' + number(item.reasonable_quantity) + '</td><td>' + number(item.excess_quantity) + '</td></tr>');
+    '</td><td>' + (item.reasonable_quantity === null ? '—' : number(item.reasonable_quantity)) + '</td><td>' +
+    (item.excess_quantity === null ? '—' : number(item.excess_quantity)) + '</td></tr>');
   $('#slow-content').innerHTML = '<p class="muted">截至 ' + esc(report.as_of) + ' · 批次 ' + number(report.totals.count) +
+    (report.totals.unresolved ? ' · 历史不完整 ' + number(report.totals.unresolved) : '') +
     ' · 超储量 ' + number(report.totals.excess_quantity) + '</p>' + (rows.length ?
     batchTable('呆滞与超储分析', ['零部件', '批次', '分类', '滞留天数', '最近出库 / 来源', '当前结余', '合理持有量', '超储量'], rows) :
     '<div class="empty-state">暂无符合条件的库存</div>');
@@ -481,6 +504,59 @@ async function loadStockFlow() {
     $('#export-flow').disabled = !rows.length;
   } catch (error) {
     if (requestId === state.stockFlowRequestId) renderLoadError('#flow-content', error.message);
+  }
+}
+
+const V510_ANALYSIS = {
+  aging: {path: 'aging', fields: {buckets: '#aging-buckets', location_id: '#aging-location', part_id: '#aging-part', group_by: '#aging-group'}},
+  outstanding: {path: 'loans-outstanding', fields: {overdue_days: '#outstanding-days'}},
+};
+
+function clearV510Analysis(kind) {
+  ++state[kind + 'RequestId'];
+  state[kind + 'Query'] = null;
+  $('#' + kind + '-content').innerHTML = '<div class="empty-state">数据或参数已变化，请重新查询</div>';
+  $('#export-' + kind).disabled = true;
+}
+
+function renderV510Analysis(kind, report) {
+  const missing = value => value === null ? '未知' : number(value);
+  if (kind === 'aging') {
+    const rows = report.items.map(item => '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) +
+      '</small><small>' + esc(item.location_code || '') + '</small></td>' + item.buckets.map(bucket =>
+        '<td>' + number(bucket.quantity) + '<small>' + (bucket.amount === null ? '成本缺失' : money(bucket.amount)) + '</small></td>').join('') +
+      '<td>' + number(item.quantity) + '</td><td>' + (item.amount === null ? '成本缺失' : money(item.amount)) +
+      '</td><td>' + missing(item.average_age_days) + '</td></tr>');
+    return '<p class="muted">截至 ' + esc(report.as_of) + ' · 总数量 ' + number(report.totals.quantity) +
+      ' · 已知成本金额 ' + money(report.totals.amount) + ' · 成本缺失数量 ' + number(report.totals.missing_cost_quantity) + '</p>' +
+      (rows.length ? batchTable('库龄分析', ['零部件', ...report.buckets.map(esc), '总数量', '金额', '加权平均库龄'], rows) :
+        '<div class="empty-state">暂无在库批次</div>');
+  }
+  const labels = {not_overdue: '未超期', '1-30': '超期1-30天', '31-60': '超期31-60天', '60+': '超期60天以上', unknown: '日期未知'};
+  const rows = report.items.map(item => '<tr' + (item.overdue ? ' class="capacity-risk"' : '') + '><td>' + esc(item.loan_id) +
+    '<small>' + esc(item.ref_no) + '</small></td><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' +
+    number(item.quantity) + '</td><td>' + esc(item.borrower) + '</td><td>' + esc(item.loan_date || '未知') + '</td><td>' +
+    missing(item.days_outstanding) + '</td><td>' + missing(item.overdue_days) + '</td><td>' + esc(labels[item.bucket] || item.bucket) + '</td></tr>');
+  return '<p class="muted">未还 ' + number(report.totals.count) + ' 笔 · 数量 ' + number(report.totals.quantity) + ' · 超期 ' +
+    number(report.totals.overdue_count) + ' 笔</p>' + (rows.length ? batchTable('借出未还与超期',
+      ['借出单', '零部件', '未还量', '借用人', '借出日期', '借出天数', '超期天数', '分档'], rows) : '<div class="empty-state">暂无未归还借出</div>');
+}
+
+async function loadV510Analysis(kind) {
+  const requestId = ++state[kind + 'RequestId'];
+  const config = V510_ANALYSIS[kind];
+  state[kind + 'Query'] = null;
+  $('#export-' + kind).disabled = true;
+  const query = new URLSearchParams(Object.fromEntries(Object.entries(config.fields).map(([key, selector]) => [key, $(selector).value.trim()]))).toString();
+  $('#' + kind + '-content').innerHTML = '<div class="loading-state">正在查询分析…</div>';
+  try {
+    const report = await api('/api/analytics/' + config.path + '?' + query);
+    if (requestId !== state[kind + 'RequestId']) return;
+    $('#' + kind + '-content').innerHTML = renderV510Analysis(kind, report);
+    state[kind + 'Query'] = query;
+    $('#export-' + kind).disabled = !report.items.length;
+  } catch (error) {
+    if (requestId === state[kind + 'RequestId']) renderLoadError('#' + kind + '-content', error.message);
   }
 }
 
@@ -881,16 +957,29 @@ function openAudit() {
 
 /* ---------------- 导出 / 导入 / 备份 ---------------- */
 async function downloadFile(path, fallbackName) {
+  const id = state.downloadRequestIds[fallbackName] = (state.downloadRequestIds[fallbackName] || 0) + 1;
+  const snapshot = [state.version, state.epoch, state.slowMovingRequestId, state.stockFlowRequestId,
+    state.utilizationRequestId, state.agingRequestId, state.outstandingRequestId].join('|');
+  const current = () => state.downloadRequestIds[fallbackName] === id && snapshot ===
+    [state.version, state.epoch, state.slowMovingRequestId, state.stockFlowRequestId,
+      state.utilizationRequestId, state.agingRequestId, state.outstandingRequestId].join('|');
   const headers = {};
   if (state.token) headers['X-Auth-Token'] = state.token;
-  const response = await fetch(path, { headers });
+  let response;
+  try { response = await fetch(path, { headers }); }
+  catch (error) { if (!current()) return false; throw error; }
+  if (!current()) return false;
   if (!response.ok) {
     let message = `下载失败（${response.status}）`;
     try { message = (await response.json()).error || message; } catch (error) { /* ignore */ }
+    if (!current()) return false;
     if (response.status === 401) openAuthModal();
     throw new Error(message);
   }
-  const blob = await response.blob();
+  let blob;
+  try { blob = await response.blob(); }
+  catch (error) { if (!current()) return false; throw error; }
+  if (!current()) return false;
   let name = fallbackName;
   const disposition = response.headers.get('Content-Disposition') || '';
   const match = disposition.match(/filename="?([^";]+)"?/);
@@ -903,9 +992,10 @@ async function downloadFile(path, fallbackName) {
   link.click();
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+  return true;
 }
 async function exportCsv(path, name) {
-  try { await downloadFile(path, name); showToast('导出文件已开始下载'); }
+  try { if (await downloadFile(path, name)) showToast('导出文件已开始下载'); }
   catch (error) { showToast(error.message, true); }
 }
 async function handleImportFile(event) {
@@ -1214,6 +1304,8 @@ document.addEventListener('click', async (event) => {
   else if (retry?.dataset.retry === '#trace-content') await loadTrace();
   else if (retry?.dataset.retry === '#slow-content') await loadSlowMoving();
   else if (retry?.dataset.retry === '#flow-content') await loadStockFlow();
+  else if (retry?.dataset.retry === '#aging-content') await loadV510Analysis('aging');
+  else if (retry?.dataset.retry === '#outstanding-content') await loadV510Analysis('outstanding');
   else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
@@ -1231,6 +1323,13 @@ $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
 $('#utilization-refresh').addEventListener('click', loadLocationUtilization);
+for (const kind of ['aging', 'outstanding']) {
+  $('#' + kind + '-form').addEventListener('submit', event => { event.preventDefault(); return loadV510Analysis(kind); });
+  $('#' + kind + '-form').addEventListener('input', () => clearV510Analysis(kind));
+  $('#export-' + kind).addEventListener('click', () => {
+    if (state[kind + 'Query']) return exportCsv('/api/export/' + V510_ANALYSIS[kind].path + '.csv?' + state[kind + 'Query'], V510_ANALYSIS[kind].path + '.csv');
+  });
+}
 $('#slow-form').addEventListener('submit', event => { event.preventDefault(); return loadSlowMoving(); });
 $('#flow-form').addEventListener('submit', event => { event.preventDefault(); return loadStockFlow(); });
 $('#slow-days').addEventListener('input', () => clearAnalysis('slow'));
@@ -1400,6 +1499,6 @@ document.addEventListener('click', (event) => {
     showToast(error.message, true);
   }
   setInterval(pollForChanges, SYNC_INTERVAL_MS);
-  await Promise.all([loadSlowMoving(), loadStockFlow()]);
+  await Promise.all([loadSlowMoving(), loadStockFlow(), loadV510Analysis('aging'), loadV510Analysis('outstanding')]);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollForChanges(); });
 })();

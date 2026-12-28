@@ -129,6 +129,20 @@
 
       <section class="page-section" id="reports">
         <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>库龄分析</h2><p>全部状态实物按剩余入库层统计。桶上界包含边界，末桶为严格超过；缺失成本不计入金额。</p></div></div>
+          <form id="aging-form" class="report-filter"><label>分档上界<input id="aging-buckets" value="30,60,90" required></label>
+            <label>库位 ID（可空）<input id="aging-location" type="number" min="1"></label><label>零件 ID（可空）<input id="aging-part" type="number" min="1"></label>
+            <label>分组<select id="aging-group"><option value="part">按零件</option><option value="location">按零件和库位</option></select></label>
+            <button class="button button-primary" type="submit">查询库龄</button><button id="export-aging" class="button button-ghost" type="button" disabled>导出库龄 CSV</button>
+          </form><div id="aging-content" aria-live="polite"><div class="empty-state">查询后显示库龄</div></div>
+        </article>
+        <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>借出未还与超期分析</h2><p>按借出天数严格超过阈值判断超期，与预计归还日看板独立。超出阈值后的天数按 1-30、31-60、60+ 分档。</p></div></div>
+          <form id="outstanding-form" class="report-filter"><label>借出天数阈值<input id="outstanding-days" type="number" min="1" max="3650" value="30" required></label>
+            <button class="button button-primary" type="submit">查询借出</button><button id="export-outstanding" class="button button-ghost" type="button" disabled>导出借出超期 CSV</button>
+          </form><div id="outstanding-content" aria-live="polite"><div class="empty-state">查询后显示未还借出</div></div>
+        </article>
+        <article class="panel analysis-panel">
           <div class="panel-heading"><div><h2>呆滞与超储分析</h2><p>按零件和批次合并全部状态实物。合理持有量沿用出库覆盖量算法，零消耗为 0。</p></div></div>
           <form id="slow-form" class="report-filter">
             <label>滞留 / 消耗窗口天数<input id="slow-days" type="number" min="1" max="3650" step="1" value="90" required></label>
@@ -200,7 +214,7 @@
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v5.9.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v5.10.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 
