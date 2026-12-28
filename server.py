@@ -30,6 +30,7 @@ import tempfile
 import threading
 import uuid
 import time
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -43,7 +44,7 @@ import external_db
 from external_db import AppError, EXTERNAL_FIELDS, FIELD_LABELS
 
 
-APP_VERSION = "5.1.0"
+APP_VERSION = "5.5.0"
 SCHEMA_VERSION = 5
 SCHEMA_REVISION = "5.1"
 BASE_DIR = Path(__file__).resolve().parent
@@ -3121,17 +3122,22 @@ class WarehouseStore:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _replenishment_payload(connection: sqlite3.Connection, days: int, cover_days: int) -> dict[str, Any]:
-        today = date.today()
-        start = (today - timedelta(days=days - 1)).isoformat()
-        out_rows = connection.execute(
-            "SELECT part_id, COALESCE(SUM(quantity), 0) AS qty FROM movements WHERE kind='outbound' AND substr(created_at,1,10)>=? GROUP BY part_id",
-            (start,),
+    def _parts_with_outbound(connection: sqlite3.Connection, start: str) -> list[sqlite3.Row]:
+        """补货和健康评分共用同一窗口的出库量，保留没有出库或库存为零的在用零件。"""
+        return connection.execute(
+            """SELECT p.id, p.code, p.name, p.unit, p.supplier, p.stock, p.min_stock, p.avg_cost, p.unit_price,
+                      COALESCE(o.qty, 0) AS outbound_qty
+               FROM parts p LEFT JOIN (
+                   SELECT part_id, SUM(quantity) AS qty FROM movements
+                   WHERE kind='outbound' AND substr(created_at,1,10)>=? GROUP BY part_id
+               ) o ON p.id=o.part_id WHERE p.active=1 ORDER BY p.id""", (start,)
         ).fetchall()
-        out_map = {row["part_id"]: int(row["qty"] or 0) for row in out_rows}
+
+    @staticmethod
+    def _replenishment_items(parts: list[sqlite3.Row], days: int, cover_days: int) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        for part in connection.execute("SELECT * FROM parts WHERE active=1 ORDER BY id").fetchall():
-            outbound_qty = out_map.get(part["id"], 0)
+        for part in parts:
+            outbound_qty = int(part["outbound_qty"])
             # 补货覆盖量 = ceil(近 N 天出库总量 / N × 覆盖天数)，用整数运算避免浮点误差
             cover_qty = (outbound_qty * cover_days + days - 1) // days if outbound_qty else 0
             target_stock = int(part["min_stock"]) + cover_qty
@@ -3149,6 +3155,13 @@ class WarehouseStore:
                 "below_min": int(part["stock"]) < int(part["min_stock"]),
             })
         items.sort(key=lambda item: (not item["below_min"], -item["suggested_qty"], item["code"]))
+        return items
+
+    @classmethod
+    def _replenishment_payload(cls, connection: sqlite3.Connection, days: int, cover_days: int) -> dict[str, Any]:
+        today = date.today()
+        start = (today - timedelta(days=days - 1)).isoformat()
+        items = cls._replenishment_items(cls._parts_with_outbound(connection, start), days, cover_days)
         return {
             "days": days, "cover_days": cover_days, "start_date": start, "as_of": today.isoformat(),
             "formula": REPLENISH_FORMULA, "items": items, "count": len(items),
@@ -3165,16 +3178,169 @@ class WarehouseStore:
             self._sync_all_stock_conn(connection)
             return self._replenishment_payload(connection, days, cover_days)
 
+    @classmethod
+    def _amount_cents(cls, part: sqlite3.Row, quantity: int) -> int:
+        """先按移动均价计算整项金额，再四舍五入到分。"""
+        amount = Decimal(str(cls._part_cost(part))) * quantity
+        return int((amount * 100).to_integral_value(rounding=ROUND_HALF_UP))
+
+    @classmethod
+    def _share(cls, numerator: int, denominator: int) -> float:
+        return cls._money4(Decimal(numerator) / denominator) if denominator else 0.0
+
+    @classmethod
+    def _abc_analysis(cls, parts: list[sqlite3.Row]) -> dict[str, Any]:
+        items = []
+        for part in parts:
+            cents = cls._amount_cents(part, part["stock"])
+            items.append({
+                "id": part["id"], "code": part["code"], "name": part["name"], "quantity": part["stock"],
+                "amount_cents": cents, "amount": cents / 100,
+            })
+        items.sort(key=lambda item: (-item["amount_cents"], item["code"]))
+        total = sum(item["amount_cents"] for item in items)
+        classes = {key: {"sku_count": 0, "quantity": 0, "amount_cents": 0} for key in "ABC"}
+        cumulative = 0
+        for item in items:
+            cents = item["amount_cents"]
+            # 用加入本项前的累计分值判断，恰好达到阈值后仍需包含首个越线项。
+            category = "C"
+            if cents > 0:
+                if cumulative * 100 <= total * 80:
+                    category = "A"
+                elif cumulative * 100 <= total * 95:
+                    category = "B"
+                cumulative += cents
+            item.update(category=category, share=cls._share(cents, total),
+                        cumulative_share=cls._share(cumulative, total))
+            group = classes[category]
+            group["sku_count"] += 1
+            group["quantity"] += item["quantity"]
+            group["amount_cents"] += cents
+
+        totals = {"sku_count": len(items), "quantity": sum(item["quantity"] for item in items), "amount_cents": total}
+        for group in [totals, *classes.values()]:
+            group["amount"] = group["amount_cents"] / 100
+            group["share"] = cls._share(group["amount_cents"], total)
+        return {
+            "totals": totals, "classes": classes, "items": items,
+            "formula": "可用量 × 移动均价，逐 SKU 四舍五入到分。金额降序，同额按编码升序。"
+                       "A 类截至累计占比首次超过 80% 的 SKU，随后 B 类截至首次超过 95% 的 SKU。"
+                       "两类均含越线项，余项和零金额归 C。",
+        }
+
+    def analytics_abc(self) -> dict[str, Any]:
+        """独立分类只需要当前可用量和成本，无需查询出库流水和入库层。"""
+        with self._write_lock, self.connect() as connection:
+            self._sync_all_stock_conn(connection)
+            parts = connection.execute(
+                "SELECT id, code, name, stock, avg_cost, unit_price FROM parts WHERE active=1"
+            ).fetchall()
+        return self._abc_analysis(parts)
+
+    @classmethod
+    def _inventory_concentration(cls, abc: dict[str, Any], locations: dict[int, Counter]) -> dict[str, Any]:
+        items = abc["items"]
+        total = abc["totals"]["amount_cents"]
+        amounts = Counter()
+        for item in items:
+            # 同一 SKU 可能分布在多个库位。按数量分摊整数分，余数相同时按库位码分配。
+            quantity = item["quantity"]
+            if not quantity:
+                continue
+            remaining = item["amount_cents"]
+            remainders = []
+            for location, qty in locations[item["id"]].items():
+                cents, remainder = divmod(item["amount_cents"] * qty, quantity)
+                amounts[location] += cents
+                remaining -= cents
+                remainders.append((-remainder, location))
+            for _, location in sorted(remainders)[:remaining]:
+                amounts[location] += 1
+
+        distribution = [
+            {"location": location, "amount_cents": cents, "amount": cents / 100, "share": cls._share(cents, total)}
+            for location, cents in sorted(amounts.items(), key=lambda pair: (-pair[1], pair[0]))
+        ]
+        return {
+            "empty": total == 0, "total_amount_cents": total,
+            "top5_share": cls._share(sum(item["amount_cents"] for item in items[:5]), total),
+            "top10_share": cls._share(sum(item["amount_cents"] for item in items[:10]), total),
+            "hhi": cls._share(sum(item["amount_cents"] ** 2 for item in items), total ** 2),
+            "location_hhi": cls._share(sum(cents ** 2 for cents in amounts.values()), total ** 2),
+            "by_location": distribution,
+            "formula": "Top N 为前 N 个 SKU 的金额占比。HHI 为各 SKU 金额占比的平方和，库位 HHI 按库位汇总后计算。"
+                       "默认或空库位归未分配。可用总金额为零时占比和指数均记为零。",
+        }
+
+    @classmethod
+    def _health_score(cls, parts: list[sqlite3.Row], totals: dict[str, Any], aged: Counter,
+                      blocked: Counter, days: int) -> dict[str, Any]:
+        physical_qty = totals["quantity"] + sum(blocked.values())
+        formula = ("得分 = 100 − Σ(权重 × 对应占比)，最后四舍五入。无出库和库龄超过 90 天按可用金额，"
+                   "隔离及过期按全部实物金额，金额分母为零时按对应数量。低库存按低于最低库存的在用 SKU 比例，"
+                   "涉及金额按补至最低库存的缺口计算。各项独立扣分，风险列出单项扣分最高的 5 条。")
+        if not physical_qty:
+            return {"score": None, "status": "数据不足", "formula": formula, "factors": [], "risks": []}
+
+        by_id = {p["id"]: p for p in parts}
+        available = totals["amount_cents"]
+        physical = available + sum(cls._amount_cents(by_id[pid], qty) for pid, qty in blocked.items())
+        idle = {p["id"]: p["stock"] for p in parts if p["stock"] and not p["outbound_qty"]}
+        shortages = {
+            item["part_id"]: item["min_stock"] - item["available"]
+            for item in cls._replenishment_items(parts, days, days) if item["below_min"]
+        }
+        # 金额按分汇总。扣分使用精确分数，展示精度不影响排序和最终的整数分。
+        rules = [
+            ("idle", f"近 {days} 天无出库", 30, idle, available or totals["quantity"], "分" if available else "数量"),
+            ("aged", "库龄超过 90 天", 25, aged, available or totals["quantity"], "分" if available else "数量"),
+            ("blocked", "隔离或过期", 25, blocked, physical or physical_qty, "分" if physical else "数量"),
+            ("low_stock", "低于最低库存", 20, shortages, len(parts), "SKU"),
+        ]
+        factors = []
+        risks = []
+        total_deduction = Fraction(0)
+        for key, label, weight, quantities, denominator, unit in rules:
+            numerator = 0
+            for part_id, qty in quantities.items():
+                part = by_id[part_id]
+                cents = cls._amount_cents(part, qty)
+                basis = {"分": cents, "数量": qty, "SKU": 1}[unit]
+                if not basis:
+                    continue
+                numerator += basis
+                risks.append({
+                    "code": part["code"], "factor": key, "reason": label, "quantity": qty,
+                    "amount_cents": cents, "amount": cents / 100, "deduction": Fraction(weight * basis, denominator),
+                })
+            deduction = Fraction(weight * numerator, denominator) if denominator else Fraction(0)
+            total_deduction += deduction
+            factors.append({
+                "key": key, "label": label, "weight": weight, "unit": unit, "numerator": numerator,
+                "denominator": denominator, "share": cls._share(numerator, denominator),
+                "deduction": cls._share(deduction.numerator, deduction.denominator),
+            })
+        risks.sort(key=lambda risk: (-risk["deduction"], risk["code"], risk["factor"]))
+        risks = risks[:5]
+        for risk in risks:
+            deduction = risk["deduction"]
+            risk["deduction"] = cls._share(deduction.numerator, deduction.denominator)
+        return {
+            "score": int(100 - total_deduction + Fraction(1, 2)), "status": "已评分",
+            "formula": formula, "factors": factors, "risks": risks,
+        }
+
     def analytics(self, days: int = 30) -> dict[str, Any]:
-        """看板增强：库存周转率（近 N 天出库成本 / 平均库存成本）与库龄分布。"""
+        """按同一库存快照统计周转、库龄、ABC 分类、集中度和健康评分。"""
         days = as_int(days, "统计天数", 1)
         if days > 365:
             raise AppError("统计天数不能超过 365")
-        today = date.today()
+        today = date.fromisoformat(self._today())
         start = (today - timedelta(days=days - 1)).isoformat()
         with self._write_lock, self.connect() as connection:
-            self._refresh_expired_conn(connection)
             self._sync_all_stock_conn(connection)
+            parts = self._parts_with_outbound(connection, start)
             cost_rows = connection.execute(
                 """SELECT kind, COALESCE(SUM(amount), 0) AS amount FROM movements
                    WHERE kind IN ('inbound','outbound') AND substr(created_at,1,10)>=? GROUP BY kind""", (start,)
@@ -3202,12 +3368,28 @@ class WarehouseStore:
             buckets = {key: {"key": key, "label": "", "min_days": low, "max_days": high, "quantity": 0, "value": Decimal(0), "parts": set()} for key, low, high in ANALYTICS_BUCKETS}
             labels = {"0-30": "0–30 天", "31-90": "31–90 天", "91-180": "91–180 天", "180+": "180 天以上"}
             unknown_received = 0
+            locations = defaultdict(Counter)
+            aged = Counter()
+            blocked = Counter()
             rows = connection.execute(
-                """SELECT s.quantity, s.received_at, s.receipt_layers, p.id AS part_id, p.avg_cost, p.unit_price, p.created_at
+                """SELECT s.quantity, s.received_at, s.receipt_layers, s.status, l.code AS location_code,
+                          p.id AS part_id, p.avg_cost, p.unit_price
                    FROM stock_items s JOIN parts p ON p.id=s.part_id
-                   WHERE p.active=1 AND s.quantity>0 AND s.status='available' AND (s.expiry_date='' OR s.expiry_date>=?)""", (today.isoformat(),)
-            ).fetchall()
+                   LEFT JOIN locations l ON l.id=s.location_id
+                   WHERE p.active=1 AND s.quantity>0 AND (
+                       s.status IN ('quarantine','expired') OR
+                       (s.status='available' AND (s.expiry_date='' OR s.expiry_date>=?))
+                   )""", (today.isoformat(),)
+            )
             for row in rows:
+                part_id = row["part_id"]
+                if row["status"] != "available":
+                    blocked[part_id] += row["quantity"]
+                    continue
+                location = row["location_code"]
+                if not location or location == "DEFAULT":
+                    location = "未分配"
+                locations[part_id][location] += row["quantity"]
                 for stamp, quantity in self._receipt_layers(row):
                     received = stamp[:10]
                     age_days = None
@@ -3219,6 +3401,8 @@ class WarehouseStore:
                     if age_days is None:
                         unknown_received += quantity
                         age_days = 0
+                    if age_days > 90:
+                        aged[part_id] += quantity
                     value = Decimal(quantity) * Decimal(str(self._part_cost(row)))
                     for key, low, high in ANALYTICS_BUCKETS:
                         if age_days >= low and (high is None or age_days <= high):
@@ -3244,7 +3428,12 @@ class WarehouseStore:
                 "total_value": float(total_value), "unknown_received_quantity": unknown_received,
                 "formula": "库龄 = 今天 − 剩余入库层日期，同维度按先进先出核销，按 0–30 / 31–90 / 91–180 / 180+ 天分桶，金额 = 数量 × 平均成本",
             }
-            return {"days": days, "as_of": today.isoformat(), "turnover": turnover, "aging": aging}
+        abc = self._abc_analysis(parts)
+        return {
+            "days": days, "as_of": today.isoformat(), "turnover": turnover, "aging": aging,
+            "abc": abc, "inventory_concentration": self._inventory_concentration(abc, locations),
+            "health_score": self._health_score(parts, abc["totals"], aged, blocked, days),
+        }
 
     # ------------------------------------------------------------------
     # v5.1 零件自定义属性模板
@@ -4627,6 +4816,9 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                 days = as_int((query.get("days") or [30])[0], "days", 1)
                 cover = as_int((query.get("cover_days") or [30])[0], "cover_days", 1)
                 self.send_json(self.store.replenishment(days, cover))
+                return
+            if path == "/api/analytics/abc":
+                self.send_json(self.store.analytics_abc())
                 return
             if path == "/api/analytics":
                 self.send_json(self.store.analytics(as_int((query.get("days") or [30])[0], "days", 1)))

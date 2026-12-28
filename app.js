@@ -187,13 +187,72 @@ async function loadCounts() {
     }).join('') : '<div class="empty-state">暂无盘点单</div>';
   } catch (error) { renderLoadError('#count-list', error.message); }
 }
-async function loadReports(days = 7) {
+function renderInventoryAnalytics({ abc, inventory_concentration: concentration, health_score: health }) {
+  const percent = (value) => Number(value).toLocaleString('zh-CN', { style: 'percent', maximumFractionDigits: 2 });
+  const row = (title, note, value) => `<div class="data-row"><div><b>${esc(title)}</b><small>${esc(note)}</small></div><strong>${esc(value)}</strong></div>`;
+  const details = (title, text) => `<details><summary>${esc(title)}</summary>${esc(text)}</details>`;
+  const classes = ['A', 'B', 'C'].map((key) => {
+    const group = abc.classes[key];
+    return row(`${key} 类 · ${number(group.sku_count)} 个 SKU`, `可用量 ${number(group.quantity)} · 占比 ${percent(group.share)}`, money(group.amount));
+  }).join('');
+  const locations = concentration.by_location.map((item) =>
+    row(item.location, `金额占比 ${percent(item.share)}`, money(item.amount))).join('');
+  const factors = health.factors.map((item) =>
+    row(item.label, `${item.unit === '分' ? '金额' : item.unit}占比 ${percent(item.share)} · 权重 ${number(item.weight)} 分`,
+      `扣 ${number(item.deduction)} 分`)).join('');
+  const risks = health.risks.map((item) =>
+    row(item.code, `${item.reason} · ${money(item.amount)}`, `扣 ${number(item.deduction)} 分`)).join('');
+
+  $('#inventory-analytics').innerHTML = `
+    <article class="panel">
+      <div class="panel-heading"><div><h2>ABC 库存分类</h2><p>${number(abc.totals.sku_count)} 个 SKU · 按可用库存金额分类</p></div>
+        <span class="mini-label">${money(abc.totals.amount)}</span></div>
+      ${abc.totals.sku_count ? classes : '<div class="empty-state">暂无零件</div>'}
+      ${details('分类规则', abc.formula)}
+    </article>
+    <article class="panel">
+      <div class="panel-heading"><div><h2>库存集中度</h2><p>按可用库存金额计算，HHI 越接近 1 越集中</p></div></div>
+      ${concentration.empty ? '<div class="empty-state">可用库存金额为零，暂无集中度</div>' : `
+        ${row('Top 5 SKU', '金额占比', percent(concentration.top5_share))}
+        ${row('Top 10 SKU', '金额占比', percent(concentration.top10_share))}
+        ${row('SKU 集中度 HHI', `库位 HHI ${Number(concentration.location_hhi).toFixed(4)}`, Number(concentration.hhi).toFixed(4))}
+        <details><summary>库位金额分布（${number(concentration.by_location.length)}）</summary>${locations}</details>`}
+    </article>
+    <article class="panel report-wide">
+      <div class="panel-heading"><h2>库存健康评分</h2>
+        <span class="mini-label">${health.score == null ? esc(health.status) : `${number(health.score)} / 100 分`}</span></div>
+      ${health.score == null ? '<div class="empty-state">暂无实物库存，无法评分</div>' : `
+        <div class="page-grid">
+          <div><p class="muted">评分明细</p>${factors}</div>
+          <div><p class="muted">主要风险 · 按扣分排序</p>${risks || '<div class="empty-state">暂无扣分项</div>'}</div>
+        </div>
+        ${details('评分规则', health.formula)}`}
+    </article>`;
+}
+
+async function loadInventoryAnalytics(days) {
   try {
-    state.reportDays = days;
+    const analytics = await api(`/api/analytics?days=${days}`);
+    if (state.reportDays === days) renderInventoryAnalytics(analytics);
+  } catch (error) {
+    if (state.reportDays === days) renderLoadError('#inventory-analytics', error.message);
+  }
+}
+
+async function loadReports(days = 7) {
+  state.reportDays = days;
+  await Promise.all([loadInventoryAnalytics(days), loadReportContent(days)]);
+}
+
+async function loadReportContent(days) {
+  try {
     const report = await api(`/api/reports?days=${days}`);
+    if (state.reportDays !== days) return;
     const top = report.outbound_top || [];
     $('#report-content').innerHTML = `<div class="report-grid"><article class="panel"><h2>出库 Top</h2><div class="data-list">${top.length ? top.map((item, index) => `<div class="data-row"><div><b>${index + 1}. ${esc(item.name)}</b><small>${esc(item.code)}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">窗口内暂无出库</div>'}</div></article><article class="panel"><h2>呆滞清单</h2><div class="data-list">${report.slow_moving?.length ? report.slow_moving.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 剩余库存最早入库 ${esc(item.earliest_inbound_at || '未知')}</small></div><strong>${number(item.stock)}</strong></div>`).join('') : '<div class="empty-state">暂无呆滞库存</div>'}</div></article><article class="panel report-wide"><h2>每日出入库快照</h2><div class="snapshot-list">${(report.daily || []).map((item) => `<div><span>${esc(item.date.slice(5))}</span><i style="width:${Math.min(100, item.inbound * 4)}%"></i><b>入 ${number(item.inbound)} · 出 ${number(item.outbound)}</b></div>`).join('')}</div></article></div>`;
-  } catch (error) { renderLoadError('#report-content', error.message); }
+  } catch (error) {
+    if (state.reportDays === days) renderLoadError('#report-content', error.message);
+  }
 }
 
 async function pollForChanges() {
