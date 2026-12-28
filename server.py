@@ -893,6 +893,7 @@ class WarehouseStore:
             # P1-7：只在 avg_cost 未初始化（NULL）时回填参考价，合法 0 均价绝不覆盖
             connection.execute("UPDATE parts SET avg_cost=unit_price WHERE avg_cost IS NULL")
             self._backfill_stock_items(connection)
+            self._backfill_stock_item_costs(connection)
             # P0-3：启动对账先刷新过期状态（同维度已有 expired 行时合并数量，不触发唯一冲突）并做一致性修复
             today = date.today().isoformat()
             self._refresh_expired_conn(connection)
@@ -967,7 +968,10 @@ class WarehouseStore:
         if not has_status_unique or "unit_cost" not in stock_columns:
             connection.execute("ALTER TABLE stock_items RENAME TO stock_items_legacy")
             connection.execute(STOCK_ITEMS_TABLE_SQL)
-            unit_cost_expr = "unit_cost" if "unit_cost" in stock_columns else "NULL"
+            unit_cost_expr = (
+                "unit_cost" if "unit_cost" in stock_columns
+                else "COALESCE((SELECT COALESCE(p.avg_cost, p.unit_price, 0) FROM parts p WHERE p.id=stock_items_legacy.part_id), 0)"
+            )
             # 显式保留原明细 id（正常一对一迁移 MIN(id) 即原 id；仅历史极端重复时才合并数量并取最小 id）
             connection.execute(f"""
                 INSERT INTO stock_items(id,part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost)
@@ -980,6 +984,7 @@ class WarehouseStore:
             connection.execute("INSERT INTO sqlite_sequence(name,seq) VALUES('stock_items',(SELECT COALESCE(MAX(id),0) FROM stock_items))")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_stock_items_part ON stock_items(part_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_stock_items_location ON stock_items(location_id)")
+        self._backfill_stock_item_costs(connection)
         # P0-4 / P1-5：count_lines 纳入完整维度 + part_version 快照（建新表迁移，去掉吞行的小唯一键）
         line_columns = {row[1] for row in connection.execute("PRAGMA table_info(count_lines)")}
         line_unique = [row for row in connection.execute("PRAGMA index_list(count_lines)").fetchall() if row[2]]
@@ -1146,8 +1151,19 @@ class WarehouseStore:
             )
             location_id = connection.execute("SELECT id FROM locations WHERE code=?", (location_code,)).fetchone()[0]
             now = utc_now()
-            connection.execute("""INSERT OR IGNORE INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at)
-                VALUES(?,?,?,?,?,'available',?,?,?)""", (row[0], location_id, row[2] or '', '', '', row[1], now, now))
+            connection.execute("""INSERT OR IGNORE INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost)
+                VALUES(?,?,?,?,?,'available',?,?,?,COALESCE((SELECT COALESCE(avg_cost, unit_price, 0) FROM parts WHERE id=?), 0))""",
+                (row[0], location_id, row[2] or '', '', '', row[1], now, now, row[0]))
+
+    @staticmethod
+    def _backfill_stock_item_costs(connection: sqlite3.Connection) -> None:
+        """迁移/启动兜底：所有 unit_cost 为 NULL 的旧明细回填零件有效均价（avg_cost，回退参考价/0），保证明细不再为 NULL。"""
+        connection.execute("""
+            UPDATE stock_items SET unit_cost=COALESCE((
+                SELECT COALESCE(p.avg_cost, p.unit_price, 0) FROM parts p WHERE p.id=stock_items.part_id
+            ), 0)
+            WHERE unit_cost IS NULL
+        """)
 
     def _insert_sample(self, connection: sqlite3.Connection, sample: tuple) -> None:
         now = utc_now()
@@ -1267,14 +1283,24 @@ class WarehouseStore:
         return float(unit_price) if unit_price is not None else 0.0
 
     @staticmethod
-    def _weighted_unit_cost(q_a: int, c_a: Any, q_b: int, c_b: Any) -> float:
-        """按数量加权合并单价；单价保留浮点精度，确保合并前后 quantity*unit_cost 总价值不丢不增。"""
+    def _weighted_unit_cost(q_a: int, c_a: Any, q_b: int, c_b: Any, fallback_cost: Any = None) -> float:
+        """按数量加权合并单价；某方明细单价为 NULL 时取零件当前有效均价 fallback_cost 参与加权，不直接套用另一方单价。"""
+        default_c = fallback_cost if fallback_cost is not None else 0
+        if c_a is None:
+            c_a = default_c
+        if c_b is None:
+            c_b = default_c
         total_q = int(q_a) + int(q_b)
         if total_q <= 0:
             return float(c_a if c_a is not None else (c_b or 0))
-        ca = Decimal(str(c_a if c_a is not None else (c_b or 0)))
-        cb = Decimal(str(c_b if c_b is not None else (c_a or 0)))
+        ca = Decimal(str(c_a))
+        cb = Decimal(str(c_b))
         return float((Decimal(int(q_a)) * ca + Decimal(int(q_b)) * cb) / Decimal(total_q))
+
+    @classmethod
+    def _part_fallback_cost_conn(cls, connection: sqlite3.Connection, part_id: int) -> float:
+        row = connection.execute("SELECT avg_cost, unit_price FROM parts WHERE id=?", (part_id,)).fetchone()
+        return cls._part_cost(row) if row else 0.0
 
     @staticmethod
     def _explicit_location_value(payload: dict[str, Any], *keys: str) -> Any:
@@ -1334,7 +1360,11 @@ class WarehouseStore:
                 src_rc = r["received_at"] or ""
                 dst_rc = target["received_at"] or ""
                 new_rc = src_rc if not dst_rc else (dst_rc if not src_rc else min(src_rc, dst_rc))
-                merged_cost = self._weighted_unit_cost(int(target["quantity"]), target["unit_cost"], int(r["quantity"]), r["unit_cost"])
+                fallback_cost = (
+                    self._part_fallback_cost_conn(connection, r["part_id"])
+                    if target["unit_cost"] is None or r["unit_cost"] is None else None
+                )
+                merged_cost = self._weighted_unit_cost(int(target["quantity"]), target["unit_cost"], int(r["quantity"]), r["unit_cost"], fallback_cost)
                 connection.execute(
                     "UPDATE stock_items SET quantity=quantity+?, updated_at=?, received_at=?, unit_cost=? WHERE id=?",
                     (int(r["quantity"]), now, new_rc, merged_cost, target["id"]),
@@ -1542,9 +1572,14 @@ class WarehouseStore:
             "SELECT * FROM stock_items WHERE part_id=? AND location_id=? AND batch=? AND serial_no=? AND expiry_date=? AND status=?",
             (part_id, location_id, b, s, e, status),
         ).fetchone()
+        fallback_cost = (
+            self._part_fallback_cost_conn(connection, part_id)
+            if (existing is not None and (existing["unit_cost"] is None or unit_cost is None)) or (existing is None and unit_cost is None)
+            else None
+        )
         if existing is not None:
             old_q, new_q = int(existing["quantity"]), int(quantity)
-            merged_cost = self._weighted_unit_cost(old_q, existing["unit_cost"], new_q, unit_cost)
+            merged_cost = self._weighted_unit_cost(old_q, existing["unit_cost"], new_q, unit_cost, fallback_cost)
             # 合并时按数量加权单价，保留原行 id，保证合并前后 quantity*unit_cost 总价值守恒
             new_rc = received_at or now
             if old_q > 0 and existing["received_at"]:
@@ -1554,9 +1589,10 @@ class WarehouseStore:
                 (new_q, now, new_rc, merged_cost, existing["id"]),
             )
         else:
+            insert_cost = unit_cost if unit_cost is not None else fallback_cost
             connection.execute("""INSERT INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (part_id, location_id, b, s, e, status, quantity, now, received_at or now, unit_cost),
+                (part_id, location_id, b, s, e, status, quantity, now, received_at or now, insert_cost),
             )
         return connection.execute(
             "SELECT * FROM stock_items WHERE part_id=? AND location_id=? AND batch=? AND serial_no=? AND expiry_date=? AND status=?",
@@ -1839,6 +1875,7 @@ class WarehouseStore:
                 connection, part_id, location_row["id"], stock, batch,
                 as_text(payload.get("serial_no"), "序列号"), as_text(payload.get("expiry_date"), "效期"),
                 as_text(payload.get("status"), "库存状态") or "available",
+                unit_cost=avg_cost,
             )
         self._sync_part_stock_conn(connection, part_id)
         self._audit(connection, "create", "part", part_id, {"code": code, "name": name, "stock": stock}, operator, version)
