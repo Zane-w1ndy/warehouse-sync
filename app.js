@@ -29,6 +29,12 @@ const state = {
   outstandingRequestId: 0,
   agingQuery: null,
   outstandingQuery: null,
+  varianceRequestId: 0,
+  provisionRequestId: 0,
+  varianceQuery: null,
+  provisionQuery: null,
+  lastAnalysisQueries: {},
+  analysisReloadId: 0,
   fefoRequestId: 0,
 };
 const SYNC_INTERVAL_MS = 2000;
@@ -145,6 +151,7 @@ async function loadDashboard() {
   updateWarehouses(summary.warehouses);
   updateFefoParts(dataChanged);
   await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays), loadOverdueLoans(), loadExpiryAlerts()]);
+  if (dataChanged) scheduleAnalysisReload();
 }
 
 function renderLoadError(selector, message) {
@@ -437,6 +444,8 @@ function invalidateInventoryPanels() {
   if (typeof clearV510Analysis === 'function') {
     clearV510Analysis('aging');
     clearV510Analysis('outstanding');
+    clearV510Analysis('variance');
+    clearV510Analysis('provision');
   }
 }
 
@@ -458,13 +467,14 @@ function renderSlowMoving() {
     '<div class="empty-state">暂无符合条件的库存</div>');
 }
 
-async function loadSlowMoving() {
+async function loadSlowMoving(savedQuery = null) {
   const requestId = ++state.slowMovingRequestId;
   $('#export-slow').disabled = true;
   state.slowMovingQuery = null;
   state.slowMovingReport = null;
   try {
-    const days = $('#slow-days').value.trim(), cover_days = $('#slow-cover-days').value.trim();
+    const saved = new URLSearchParams(savedQuery || '');
+    const days = savedQuery ? saved.get('days') : $('#slow-days').value.trim(), cover_days = savedQuery ? saved.get('cover_days') : $('#slow-cover-days').value.trim();
     if (![days, cover_days].every(value => /^[1-9][0-9]*$/.test(value) && Number(value) <= 3650)) throw new Error('天数必须为 1 至 3650 的整数');
     const query = new URLSearchParams({days, cover_days}).toString();
     $('#slow-content').innerHTML = '<div class="loading-state">正在分析呆滞与超储…</div>';
@@ -472,6 +482,7 @@ async function loadSlowMoving() {
     if (requestId !== state.slowMovingRequestId) return;
     state.slowMovingReport = report;
     state.slowMovingQuery = query;
+    state.lastAnalysisQueries.slow = query;
     renderSlowMoving();
     $('#export-slow').disabled = !report.items.length;
   } catch (error) {
@@ -479,12 +490,12 @@ async function loadSlowMoving() {
   }
 }
 
-async function loadStockFlow() {
+async function loadStockFlow(savedQuery = null) {
   const requestId = ++state.stockFlowRequestId;
   $('#export-flow').disabled = true;
   state.stockFlowQuery = null;
   try {
-    const months = $('#flow-months').value.trim();
+    const months = savedQuery ? new URLSearchParams(savedQuery).get('months') : $('#flow-months').value.trim();
     if (!/^[1-9][0-9]*$/.test(months) || Number(months) > 24) throw new Error('月份必须为 1 至 24 的整数');
     const query = new URLSearchParams({months}).toString();
     $('#flow-content').innerHTML = '<div class="loading-state">正在分析流转趋势…</div>';
@@ -501,6 +512,7 @@ async function loadStockFlow() {
       (rows.length ? batchTable('库存流转趋势', ['自然月', '入库', '出库', '其他净变化', '净变动', '期末结余', '月均库存', '周转天数'], rows) :
       '<div class="empty-state">暂无流转数据</div>');
     state.stockFlowQuery = query;
+    state.lastAnalysisQueries.flow = query;
     $('#export-flow').disabled = !rows.length;
   } catch (error) {
     if (requestId === state.stockFlowRequestId) renderLoadError('#flow-content', error.message);
@@ -509,7 +521,9 @@ async function loadStockFlow() {
 
 const V510_ANALYSIS = {
   aging: {path: 'aging', fields: {buckets: '#aging-buckets', location_id: '#aging-location', part_id: '#aging-part', group_by: '#aging-group'}},
-  outstanding: {path: 'loans-outstanding', fields: {overdue_days: '#outstanding-days'}},
+  outstanding: {path: 'loans-outstanding', fields: {overdue_days: '#outstanding-days', limit: '#outstanding-limit', offset: '#outstanding-offset'}},
+  variance: {path: 'count-variance', fields: {from: '#variance-from', to: '#variance-to', location_id: '#variance-location', part_id: '#variance-part'}},
+  provision: {path: 'inventory-provision', fields: {location_id: '#provision-location', part_id: '#provision-part'}},
 };
 
 function clearV510Analysis(kind) {
@@ -520,16 +534,17 @@ function clearV510Analysis(kind) {
 }
 
 function renderV510Analysis(kind, report) {
+  if (kind === 'variance' || kind === 'provision') return renderV511Analysis(kind, report);
   const missing = value => value === null ? '未知' : number(value);
   if (kind === 'aging') {
     const rows = report.items.map(item => '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) +
       '</small><small>' + esc(item.location_code || '') + '</small></td>' + item.buckets.map(bucket =>
         '<td>' + number(bucket.quantity) + '<small>' + (bucket.amount === null ? '成本缺失' : money(bucket.amount)) + '</small></td>').join('') +
       '<td>' + number(item.quantity) + '</td><td>' + (item.amount === null ? '成本缺失' : money(item.amount)) +
-      '</td><td>' + missing(item.average_age_days) + '</td></tr>');
+      '</td><td>' + number(item.unknown_age_quantity) + '<small>' + money(item.unknown_age_amount) + ' · 缺成本 ' + number(item.unknown_age_missing_cost_quantity) + '</small></td><td>' + missing(item.average_age_days) + '</td></tr>');
     return '<p class="muted">截至 ' + esc(report.as_of) + ' · 总数量 ' + number(report.totals.quantity) +
-      ' · 已知成本金额 ' + money(report.totals.amount) + ' · 成本缺失数量 ' + number(report.totals.missing_cost_quantity) + '</p>' +
-      (rows.length ? batchTable('库龄分析', ['零部件', ...report.buckets.map(esc), '总数量', '金额', '加权平均库龄'], rows) :
+      ' · 未知库龄数量 ' + number(report.totals.unknown_age_quantity) + ' · 未知库龄金额 ' + money(report.totals.unknown_age_amount) + ' · 未来日期异常数量 ' + number(report.totals.future_received_quantity) + ' · 已知成本金额 ' + money(report.totals.amount) + ' · 成本缺失数量 ' + number(report.totals.missing_cost_quantity) + '</p>' +
+      (rows.length ? batchTable('库龄分析', ['零部件', ...report.buckets.map(esc), '总数量', '金额', '未知库龄 / 金额', '加权平均库龄'], rows) :
         '<div class="empty-state">暂无在库批次</div>');
   }
   const labels = {not_overdue: '未超期', '1-30': '超期1-30天', '31-60': '超期31-60天', '60+': '超期60天以上', unknown: '日期未知'};
@@ -537,26 +552,32 @@ function renderV510Analysis(kind, report) {
     '<small>' + esc(item.ref_no) + '</small></td><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' +
     number(item.quantity) + '</td><td>' + esc(item.borrower) + '</td><td>' + esc(item.loan_date || '未知') + '</td><td>' +
     missing(item.days_outstanding) + '</td><td>' + missing(item.overdue_days) + '</td><td>' + esc(labels[item.bucket] || item.bucket) + '</td></tr>');
+  const bucketRows = (report.by_bucket || []).map(item => '<tr><td>' + esc(labels[item.bucket] || item.bucket) +
+    '</td><td>' + number(item.quantity) + '</td><td>' + money(item.amount) + '</td><td>' + number(item.overdue_quantity) +
+    '</td><td>' + money(item.overdue_amount) + '</td><td>' + number(item.missing_cost_quantity) + '</td></tr>');
   return '<p class="muted">未还 ' + number(report.totals.count) + ' 笔 · 数量 ' + number(report.totals.quantity) + ' · 超期 ' +
-    number(report.totals.overdue_count) + ' 笔</p>' + (rows.length ? batchTable('借出未还与超期',
-      ['借出单', '零部件', '未还量', '借用人', '借出日期', '借出天数', '超期天数', '分档'], rows) : '<div class="empty-state">暂无未归还借出</div>');
+    number(report.totals.overdue_count) + ' 笔 · 超期数量 ' + number(report.summary?.overdue_quantity) + ' · 超期已知金额 ' + money(report.summary?.overdue_amount) + ' · 缺成本数量 ' + number(report.summary?.missing_cost_quantity) + ' · 未知状态数量 ' + number(report.summary?.unknown_status_quantity) + '</p>' + (rows.length ? batchTable('借出未还与超期',
+      ['借出单', '零部件', '未还量', '借用人', '借出日期', '借出天数', '超期天数', '分档'], rows) : '<div class="empty-state">暂无未归还借出</div>') +
+      (bucketRows.length ? batchTable('借出数量与金额分档', ['分档', '未还量', '已知金额', '超期数量', '超期已知金额', '缺成本数量'], bucketRows) : '');
 }
 
-async function loadV510Analysis(kind) {
+async function loadV510Analysis(kind, savedQuery = null) {
   const requestId = ++state[kind + 'RequestId'];
   const config = V510_ANALYSIS[kind];
   state[kind + 'Query'] = null;
   $('#export-' + kind).disabled = true;
-  const query = new URLSearchParams(Object.fromEntries(Object.entries(config.fields).map(([key, selector]) => [key, $(selector).value.trim()]))).toString();
+  const query = savedQuery ?? new URLSearchParams(Object.fromEntries(Object.entries(config.fields).map(([key, selector]) => [key, $(selector).value.trim() || (kind === 'outstanding' && key === 'limit' ? '100' : kind === 'outstanding' && key === 'offset' ? '0' : '')]))).toString();
+  const version = state.version, epoch = state.epoch;
   $('#' + kind + '-content').innerHTML = '<div class="loading-state">正在查询分析…</div>';
   try {
     const report = await api('/api/analytics/' + config.path + '?' + query);
-    if (requestId !== state[kind + 'RequestId']) return;
+    if (requestId !== state[kind + 'RequestId'] || version !== state.version || epoch !== state.epoch) return;
     $('#' + kind + '-content').innerHTML = renderV510Analysis(kind, report);
     state[kind + 'Query'] = query;
+    state.lastAnalysisQueries[kind] = query;
     $('#export-' + kind).disabled = !report.items.length;
   } catch (error) {
-    if (requestId === state[kind + 'RequestId']) renderLoadError('#' + kind + '-content', error.message);
+    if (requestId === state[kind + 'RequestId'] && version === state.version && epoch === state.epoch) renderLoadError('#' + kind + '-content', error.message);
   }
 }
 
@@ -700,7 +721,7 @@ function renderParts() {
     return `<tr>
       <td><div class="part-title">${esc(part.name)}</div><div class="part-code">${esc(part.code)} · ${esc(part.spec || '未填写规格')}${supplier}</div></td>
       <td>${esc(part.warehouse)}<div class="part-code">批次 ${esc(part.batch || '—')} · 库位 ${esc(part.location || '—')}</div></td>
-      <td><span class="stock-number ${low ? 'low' : ''}">${number(part.stock)}</span> <small class="unit">${esc(part.unit || '件')}</small><div class="stock-sub">${low ? '需要补货' : '库存正常'}</div></td>
+      <td><span class="stock-number ${low ? 'low' : ''}">${number(part.stock)}</span> <small class="unit">${esc(part.unit || '件')}</small><div class="stock-sub">${part.inventory_read_only ? '历史库存异常：仅可只读核对' : low ? '需要补货' : '库存正常'}</div></td>
       <td>${number(part.min_stock ?? part.safe_stock)}</td>
       <td>${money(part.avg_cost ?? part.unit_price)}</td>
       <td>${part.loss ? `<span class="badge low">${number(part.loss)} 件</span>` : '<span class="badge ok">无损耗</span>'}</td>
@@ -837,6 +858,7 @@ function updateReasonOptions() {
   select.innerHTML = (REASONS[kind] || []).map((reason) => `<option value="${esc(reason)}">${esc(reason)}</option>`).join('');
 }
 function openMovement(id) {
+  if (state.parts.find(part => String(part.id) === String(id))?.inventory_read_only) { showToast('历史库存异常，仅可只读核对', true); return; }
   const part = state.parts.find((item) => item.id === id);
   if (!part) return;
   state.movement = { partId: id, kind: 'inbound', version: part.version };
@@ -884,6 +906,7 @@ async function submitMovement() {
 
 /* ---------------- 盘点调整 ---------------- */
 function openAdjust(id) {
+  if (state.parts.find(part => String(part.id) === String(id))?.inventory_read_only) { showToast('历史库存异常，仅可只读核对', true); return; }
   const part = state.parts.find((item) => item.id === id);
   if (!part) return;
   state.adjustSnapshot = { id: part.id, version: part.version, stock: part.stock, name: part.name, code: part.code, unit: part.unit || '件' };
@@ -958,11 +981,12 @@ function openAudit() {
 /* ---------------- 导出 / 导入 / 备份 ---------------- */
 async function downloadFile(path, fallbackName) {
   const id = state.downloadRequestIds[fallbackName] = (state.downloadRequestIds[fallbackName] || 0) + 1;
-  const snapshot = [state.version, state.epoch, state.slowMovingRequestId, state.stockFlowRequestId,
-    state.utilizationRequestId, state.agingRequestId, state.outstandingRequestId].join('|');
+  const owner = {'slow-moving.csv': 'slowMovingRequestId', 'stock-flow.csv': 'stockFlowRequestId',
+    'location-utilization.csv': 'utilizationRequestId', 'aging.csv': 'agingRequestId', 'loans-outstanding.csv': 'outstandingRequestId',
+    'count-variance.csv': 'varianceRequestId', 'inventory-provision.csv': 'provisionRequestId'}[fallbackName];
+  const snapshot = [state.version, state.epoch, owner ? state[owner] : ''].join('|');
   const current = () => state.downloadRequestIds[fallbackName] === id && snapshot ===
-    [state.version, state.epoch, state.slowMovingRequestId, state.stockFlowRequestId,
-      state.utilizationRequestId, state.agingRequestId, state.outstandingRequestId].join('|');
+    [state.version, state.epoch, owner ? state[owner] : ''].join('|');
   const headers = {};
   if (state.token) headers['X-Auth-Token'] = state.token;
   let response;
@@ -1306,6 +1330,8 @@ document.addEventListener('click', async (event) => {
   else if (retry?.dataset.retry === '#flow-content') await loadStockFlow();
   else if (retry?.dataset.retry === '#aging-content') await loadV510Analysis('aging');
   else if (retry?.dataset.retry === '#outstanding-content') await loadV510Analysis('outstanding');
+  else if (retry?.dataset.retry === '#variance-content') await loadV510Analysis('variance');
+  else if (retry?.dataset.retry === '#provision-content') await loadV510Analysis('provision');
   else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
@@ -1323,7 +1349,7 @@ $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
 $('#utilization-refresh').addEventListener('click', loadLocationUtilization);
-for (const kind of ['aging', 'outstanding']) {
+for (const kind of ['aging', 'outstanding', 'variance', 'provision']) {
   $('#' + kind + '-form').addEventListener('submit', event => { event.preventDefault(); return loadV510Analysis(kind); });
   $('#' + kind + '-form').addEventListener('input', () => clearV510Analysis(kind));
   $('#export-' + kind).addEventListener('click', () => {
@@ -1442,7 +1468,7 @@ $('#export-parts').addEventListener('click', () => exportCsv('/api/export/parts.
 $('#export-movements').addEventListener('click', () => exportCsv('/api/export/movements.csv', 'movements.csv'));
 $('#import-parts').addEventListener('click', () => $('#import-file').click());
 $('#import-file').addEventListener('change', handleImportFile);
-$('#backup-db').addEventListener('click', async () => { try { await downloadFile('/api/backup.db', 'warehouse-backup.db'); showToast('备份文件已开始下载'); } catch (error) { showToast(error.message, true); } });
+$('#backup-db').addEventListener('click', async () => { try { if (await downloadFile('/api/backup.db', 'warehouse-backup.db')) showToast('备份文件已开始下载'); } catch (error) { showToast(error.message, true); } });
 $('#restore-btn').addEventListener('click', () => $('#restore-file').click());
 $('#restore-file').addEventListener('change', handleRestoreFile);
 $('#demo-button').addEventListener('click', async () => {
@@ -1485,6 +1511,52 @@ document.addEventListener('click', (event) => {
   if (delBtn) deleteExternalSource(Number(delBtn.dataset.extDel));
 });
 
+function scheduleAnalysisReload() {
+  const generation = ++state.analysisReloadId;
+  const version = state.version, epoch = state.epoch;
+  const saved = {...state.lastAnalysisQueries};
+  const guards = {slow: state.slowMovingRequestId, flow: state.stockFlowRequestId};
+  for (const kind of Object.keys(V510_ANALYSIS)) guards[kind] = state[kind + 'RequestId'];
+  setTimeout(() => {
+    if (generation !== state.analysisReloadId || version !== state.version || epoch !== state.epoch) return;
+    const work = [];
+    for (const [kind, query] of Object.entries(saved)) {
+      const field = kind === 'slow' ? 'slowMovingRequestId' : kind === 'flow' ? 'stockFlowRequestId' : kind + 'RequestId';
+      if (state[field] !== guards[kind]) continue;
+      work.push(kind === 'slow' ? loadSlowMoving(query) : kind === 'flow' ? loadStockFlow(query) : loadV510Analysis(kind, query));
+    }
+    Promise.allSettled(work);
+  }, 0);
+}
+
+function renderV511Analysis(kind, report) {
+  const amount = value => value === null ? '成本缺失' : money(value);
+  const percent = value => value === null ? '—' : esc((Number(value) * 100).toFixed(2)) + '%';
+  if (kind === 'variance') {
+    const labels = {gain: '盘盈', loss: '盘亏', equal: '一致'};
+    const rows = report.items.map(item => '<tr class="variance-' + (item.classification === 'gain' ? 'gain' : item.classification === 'loss' ? 'loss' : 'equal') + '"><td>' +
+      esc(item.ref_no) + '<small>' + esc(item.count_date) + ' · ' + esc(item.sheet_status) + '</small></td><td>' + esc(item.code) + '<small>' + esc(item.name) +
+      '</small></td><td>' + esc(item.location_code) + '<small>' + esc(item.batch) + '</small></td><td>' + number(item.book_quantity) + '</td><td>' +
+      number(item.counted_quantity) + '</td><td>' + number(item.difference) + '<small>' + esc(labels[item.classification] || item.classification) +
+      '</small></td><td>' + percent(item.difference_rate) + '</td><td>' + amount(item.net_amount) + '</td></tr>');
+    const groups = report.by_part.map(item => '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + number(item.gain_quantity) +
+      '<small>' + money(item.gain_amount) + '</small></td><td>' + number(item.loss_quantity) + '<small>' + money(item.loss_amount) + '</small></td><td>' + money(item.net_amount) +
+      '</td><td>' + percent(item.accuracy) + '</td></tr>');
+    return '<p class="muted">已盘明细 ' + number(report.totals.line_count) + ' · 准确率 ' + percent(report.totals.accuracy) + ' · 盘盈 ' + money(report.totals.gain_amount) +
+      ' · 盘亏 ' + money(report.totals.loss_amount) + ' · 净差异 ' + money(report.totals.net_amount) + ' · 缺成本差异数量 ' + number(report.totals.missing_cost_quantity) +
+      ' · 未录实盘 ' + number(report.uncounted_lines) + '</p>' + (rows.length ? batchTable('盘点差异明细', ['盘点单 / 日期', '零部件', '库位 / 批次', '理论', '实盘', '差异', '差异率', '净差异金额'],rows) +
+      batchTable('按零件汇总', ['零部件','盘盈量 / 金额','盘亏量 / 金额','净差异金额','准确率'],groups) : '<div class="empty-state">暂无盘点差异记录</div>') +
+      '<p class="muted">' + esc(report.formula) + '</p>';
+  }
+  const rows = report.items.map(item => '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + number(item.quantity) + '</td><td>' +
+    amount(item.book_amount) + '</td><td>' + percent(item.weighted_provision_rate) + '</td><td>' + amount(item.provision_amount) + '</td><td>' + amount(item.net_realizable) +
+    '</td><td>' + number(item.unknown_age_quantity) + '<small>' + money(item.unknown_age_amount) + '</small></td><td>' + number(item.missing_cost_quantity) + '</td></tr>');
+  return '<p class="muted">截至 ' + esc(report.as_of) + ' · 账面金额 ' + money(report.totals.book_amount) + ' · 建议计提 ' + money(report.totals.provision_amount) +
+    ' · 净可变现估值 ' + money(report.totals.net_realizable) + ' · 未知库龄 ' + number(report.totals.unknown_age_quantity) + ' · 缺成本数量 ' + number(report.totals.missing_cost_quantity) + '</p>' +
+    (rows.length ? batchTable('库存减值计提建议', ['零部件','数量','账面金额','加权比例','建议计提','净可变现估值','未知库龄 / 金额','缺成本数量'],rows) :
+      '<div class="empty-state">暂无可计提库存</div>') + '<p class="muted">' + esc(report.formula) + '</p>';
+}
+
 (async function init() {
   try {
     await refreshAuthStatus();
@@ -1499,6 +1571,6 @@ document.addEventListener('click', (event) => {
     showToast(error.message, true);
   }
   setInterval(pollForChanges, SYNC_INTERVAL_MS);
-  await Promise.all([loadSlowMoving(), loadStockFlow(), loadV510Analysis('aging'), loadV510Analysis('outstanding')]);
+  await Promise.all([loadSlowMoving(), loadStockFlow(), loadV510Analysis('aging'), loadV510Analysis('outstanding'), loadV510Analysis('variance'), loadV510Analysis('provision')]);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollForChanges(); });
 })();

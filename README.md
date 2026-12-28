@@ -1,8 +1,34 @@
-# 仓库同步系统 · Warehouse Sync v5.10.0（开发版）
+# 仓库同步系统 · Warehouse Sync v5.11.0（开发版）
 
 > 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗、调拨或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
 
-## v5.10.0 库龄与借出未还分析及 r8 修复
+## v5.11.0 盘点差异、减值计提建议及 Plus r9 修复
+
+「报表 → 盘点差异」支持开始日期、结束日期、库位 ID 和零件 ID；逐行显示理论量、实盘量、差异率与盘盈盘亏，另列按零件汇总和准确率。「报表 → 减值计提建议」按当前正结余实物的库龄及成本给出建议金额。两块面板均有空态、错误重试、CSV、请求序号和窄屏横向表格。
+
+### 新增接口与只读口径
+
+- GET /api/analytics/count-variance?from=&to=&location_id=&part_id= 和 GET /api/export/count-variance.csv。实际数据表为 count_sheets/count_lines；理论量沿用创建盘点单时完整库存维度的 book_quantity 快照，不使用今天的库存重算。差异量为实盘减理论，理论为 0 时 difference_rate=null。
+- 业务日期采用盘点单 snapshot_at 的东八区日期，from/to 两端包含，允许单边或不限制；非法日期、颠倒区间、非法类型、重复或未知参数返回 400，ID 不存在返回 404。单据所有状态保留并输出 sheet_status，冲销记录可辨识；未录实盘的明细仅计入 uncounted_lines，不进入准确率分母。
+- items 为明细，by_part 为零件汇总，totals 为总计。零件盘盈/盘亏数量和金额均为正值，net_amount=盘盈金额−盘亏金额；准确率为零差异明细数除以已盘明细数，零分母 null。按净差异金额绝对值降序、零件 ID 升序；缺成本组按已知净金额排序。
+- 差异金额沿用盘点已保存的 unit_cost/amount，其中 amount 为历史过账金额，不拿当前均价伪造历史成本。缺少可靠快照时金额 null、cost_basis=unknown，差异数量计入 missing_cost_quantity；已知部分金额可汇总，零差异金额为 0。JSON 与 CSV 使用相同明细数据，CSV 列名使用中文，顺序记录在新测试及交接清单中。
+- GET /api/analytics/inventory-provision?location_id=&part_id= 和 GET /api/export/inventory-provision.csv。按修复后的 aging 获取全部状态、全部零件的当前正结余入库层；ID 参数规则同上，其他参数返回 400。默认固定比例为：0–90 天 0%，91–180 天 10%，181–365 天 30%，超过 365 天 50%。合法未来日期按 0 天、0% 处理并保留异常标记。
+- 计提 items 按零件汇总，含 book_amount、按已知账面金额加权的名义比例 weighted_provision_rate、provision_amount、net_realizable=book_amount−provision_amount，以及未知库龄数量/金额和缺成本数量；details 保留逐层依据。未知库龄按 0 计提且单列，缺成本明细金额 null 并从金额汇总中排除；空库列表为空、金额为 0、加权比例为 null。此为固定规则的管理建议值。
+- 金额最小精度为万分之一元。库龄先对稳定顺序的原金额累计舍入，再将相邻累计值之差分配给明细；顺序为零件 ID、库位 ID、批次、库存 ID、较新入库层优先。库龄 details/by_batch/by_location/by_part/items/totals 全部累加同一整数 amount_units，未知库龄金额单列。计提按稳定身份顺序累计舍入，零件与总计只累加整数；响应同时提供金额整数单位，便于精确对账，避免客户端浮点加法误差。
+- 新分析及 CSV 全部只读，不调用库存同步、状态刷新、审计或流水写入；权限沿用现有公开报表，原写入及备份接口继续校验管理员会话。CSV 沿用 _csv_safe_cell、UTF-8 BOM、CRLF、固定文件名和既有下载响应头。
+
+### r9 修复、兼容与工程决策
+
+- 两条旧库回填路径只写 updated_at，无证据的 received_at 留空；按匹配零件和批次的最早入库/精确期初审计推断，否则 basis=unknown、age_days=null。重复启动不重新生成入库日期。合法未来入库日期夹为 0 天，默认 0-30 桶，future_received_date=true，前端展示异常数量。
+- 单零件跨批次/库位聚合超过 int64 时保留每条 INTEGER 实物及原缓存，不截断、不转 REAL，不进行会溢出的过期合并。查询用 Python 精确聚合，返回 inventory_read_only/stock_exception/physical_quantity，概览附 inventory_exceptions，界面明确只读；业务增减库存和隔离状态转换均返回 409。新业务仍执行单零件 1000000000 上限。修复原明细后再次启动可恢复正常缓存与操作。
+- 容量共用 _location_capacity_conn。正常入库严格拒绝超容并整单回滚；历史启动/恢复保留已存在实物是明确例外，统一写 legacy_capacity_warnings 并展示 legacy_over_capacity。该例外的专项测试名称包含 legacy_overcapacity_exception_preserves_physical_stock，原 r8 测试保持不变。
+- 先查筛选范围内库存，仅日期缺口按相关零件和批次批取入库历史；完整日期不读历史。流转一次遍历同时累计完整性与月份；reports 批取最早入库日期。日期窗口使用 SQLite 内置 date(时间戳,'+8 hours') 表达式索引及同一表达式，支持纯日期、UTC 和显式偏移时间；不依赖连接注册自定义函数，普通 SQLite 完整性检查和旧脚本保持可用。
+- 借出增加 limit（默认 100、1–500）和 offset（默认 0、0–1000000），前端同名参数；CSV 验证参数但完整导出。SQL 过滤 returned 和零余额，未知状态保留数量、标记 unknown_status 且不推测超期。金额使用实际未还借出切片 loan_items.unit_cost 原成本，缺切片、余额不符或缺成本单列。为兼容原有完整相等断言，旧 totals/top_parts 保持原结构，扩展金额、overdue_quantity/overdue_amount 和缺口计入 summary；by_bucket按未超期、1-30、31-60、60+、unknown五档返回完整数量和金额汇总，前端显示且不受分页裁剪；不改动旧测试。
+- 下载绑定自身序号、自己的面板请求和数据版本；备份不绑定分析面板参数，只有实际创建下载才提示成功。版本或 epoch 变化后作废旧请求，并自动用最近成功参数重载；定时重载前若用户已改参数则放弃该次重载，避免覆盖用户输入。同版本刷新不重载。
+
+新增回归在 tests/test_v511.py 和 tests/v511_preview.cjs，包含真实启动/恢复、金额守恒、边界日期、HTTP、CSV、权限及磁盘真实前端函数执行。本轮实跑新增 61 条，全量 Ran 394 tests in 17.077s、OK，rc=0。实测记录和完整测试名称见 HANDOFF 顶部与 tests/V511_CASES.md；旧版本测试数字为历史记录。
+
+## v5.10.0 库龄与借出未还分析及 r8 修复（历史版本说明）
 
 在「报表 → 库龄分析」填写逗号分隔的桶上界，可按库位 ID、零件 ID 筛选，选择按零件或按零件和库位分组。在「报表 → 借出未还与超期分析」设置借出天数阈值，查看当前未还量与超期分档。两个面板都有 CSV、空态、错误态和独立请求序号。
 

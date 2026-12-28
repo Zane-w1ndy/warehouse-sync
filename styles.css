@@ -75,6 +75,10 @@
 .capacity-panel .report-filter input[type=number]{width:170px}
 .capacity-panel progress{width:100px;max-width:100%;accent-color:var(--blue)}
 .capacity-risk{color:#ae3846}
+.variance-gain td{background:#eefaf3;color:#236343}
+.variance-loss td{background:#fff0f0;color:#ae3846}
+.analysis-panel .report-filter{flex-wrap:wrap}
+@media(max-width:600px){.analysis-panel .report-filter label{flex:1 1 130px}.analysis-panel .report-filter input{max-width:100%;width:100%;box-sizing:border-box}.analysis-panel .panel-heading{flex-wrap:wrap}.analysis-panel .batch-scroll{max-width:100%}}
 #overdue-board,#expiry-board{margin-bottom:17px;overflow-wrap:anywhere}
 #overdue-board .panel-heading,#expiry-board .panel-heading,.report-filter{flex-wrap:wrap;align-items:flex-end;gap:12px}
 .report-filter{display:flex;gap:8px}

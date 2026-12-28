@@ -30,3 +30,9 @@
 - InvenTree（MIT License）仅借鉴库龄、库存持有与借出管理的概念，未复制代码。
 - GreaterWMS（Apache License 2.0）仅借鉴库龄与资金占用看板的概念，未复制代码。
 - 本版本没有新增第三方运行时依赖。
+
+## v5.11.0 设计参考
+
+- InvenTree（MIT License）仅借鉴库存盘点快照与库存估值的概念，代码独立实现，未复制源码。
+- GreaterWMS（Apache License 2.0）仅借鉴盘点差异与减值看板的概念，代码独立实现，未复制源码。
+- 保留全部既有声明；本版本仍仅使用原有 Python 标准库、SQLite 和原生前端，无新增第三方运行时依赖。

@@ -129,6 +129,21 @@
 
       <section class="page-section" id="reports">
         <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>盘点差异</h2><p>理论量采用盘点单创建时的库存快照，起止业务日期包含当日。缺少历史成本的金额单列。</p></div></div>
+          <form id="variance-form" class="report-filter">
+            <label>开始日期<input id="variance-from" type="date"></label><label>结束日期<input id="variance-to" type="date"></label>
+            <label>库位 ID（可空）<input id="variance-location" type="number" min="1"></label><label>零件 ID（可空）<input id="variance-part" type="number" min="1"></label>
+            <button class="button button-primary" type="submit">查询盘点差异</button><button id="export-variance" class="button button-ghost" type="button" disabled>下载盘点差异 CSV</button>
+          </form><div id="variance-content" aria-live="polite"><div class="empty-state">查询后显示盘点差异</div></div>
+        </article>
+        <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>减值计提建议</h2><p>0–90 天 0%，91–180 天 10%，181–365 天 30%，超过 365 天 50%；未知库龄按 0 计提，缺成本单列。</p></div></div>
+          <form id="provision-form" class="report-filter">
+            <label>库位 ID（可空）<input id="provision-location" type="number" min="1"></label><label>零件 ID（可空）<input id="provision-part" type="number" min="1"></label>
+            <button class="button button-primary" type="submit">查询计提建议</button><button id="export-provision" class="button button-ghost" type="button" disabled>下载计提建议 CSV</button>
+          </form><div id="provision-content" aria-live="polite"><div class="empty-state">查询后显示减值计提建议</div></div>
+        </article>
+        <article class="panel analysis-panel">
           <div class="panel-heading"><div><h2>库龄分析</h2><p>全部状态实物按剩余入库层统计。桶上界包含边界，末桶为严格超过；缺失成本不计入金额。</p></div></div>
           <form id="aging-form" class="report-filter"><label>分档上界<input id="aging-buckets" value="30,60,90" required></label>
             <label>库位 ID（可空）<input id="aging-location" type="number" min="1"></label><label>零件 ID（可空）<input id="aging-part" type="number" min="1"></label>
@@ -139,6 +154,8 @@
         <article class="panel analysis-panel">
           <div class="panel-heading"><div><h2>借出未还与超期分析</h2><p>按借出天数严格超过阈值判断超期，与预计归还日看板独立。超出阈值后的天数按 1-30、31-60、60+ 分档。</p></div></div>
           <form id="outstanding-form" class="report-filter"><label>借出天数阈值<input id="outstanding-days" type="number" min="1" max="3650" value="30" required></label>
+            <label>每页数量<input id="outstanding-limit" type="number" min="1" max="500" value="100" required></label>
+            <label>跳过条数<input id="outstanding-offset" type="number" min="0" max="1000000" value="0" required></label>
             <button class="button button-primary" type="submit">查询借出</button><button id="export-outstanding" class="button button-ghost" type="button" disabled>导出借出超期 CSV</button>
           </form><div id="outstanding-content" aria-live="polite"><div class="empty-state">查询后显示未还借出</div></div>
         </article>
@@ -214,7 +231,7 @@
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v5.10.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v5.11.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 
