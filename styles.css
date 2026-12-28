@@ -68,6 +68,13 @@
 #inventory-analytics .data-row b{overflow-wrap:anywhere}
 #inventory-analytics .data-row small{white-space:normal;font-size:11px}
 #inventory-analytics .data-row strong{font-variant-numeric:tabular-nums}
+.capacity-panel{margin-bottom:17px;overflow-wrap:anywhere}
+.capacity-panel .panel-heading{flex-wrap:wrap;gap:12px}
+.capacity-panel .report-filter{flex-wrap:wrap;align-items:flex-end;margin-bottom:16px}
+.capacity-panel .report-filter select{max-width:240px}
+.capacity-panel .report-filter input[type=number]{width:170px}
+.capacity-panel progress{width:100px;max-width:100%;accent-color:var(--blue)}
+.capacity-risk{color:#ae3846}
 #overdue-board,#expiry-board{margin-bottom:17px;overflow-wrap:anywhere}
 #overdue-board .panel-heading,#expiry-board .panel-heading,.report-filter{flex-wrap:wrap;align-items:flex-end;gap:12px}
 .report-filter{display:flex;gap:8px}

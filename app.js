@@ -17,6 +17,8 @@ const state = {
   reportDays: 7,
   reportRequestId: 0,
   dashboardRequestId: 0,
+  utilizationRequestId: 0,
+  traceRequestId: 0,
   fefoRequestId: 0,
 };
 const SYNC_INTERVAL_MS = 2000;
@@ -326,6 +328,81 @@ function updateFefoParts(dataChanged = false) {
   select.value = parts.some(part => String(part.id) === previous) ? previous : '';
   // 同版本重复刷新保留建议和在途查询，数据变化或所选零件失效时才作废。
   if (dataChanged || select.value !== previous) clearFefo();
+  updateTraceParts(dataChanged);
+}
+
+function updateTraceParts(dataChanged = false) {
+  const select = $('#trace-part');
+  const previous = select.value;
+  select.innerHTML = '<option value="">选择零部件</option>' + state.parts.map(part =>
+    '<option value="' + esc(part.id) + '">' + esc(part.code) + ' · ' + esc(part.name) + '</option>').join('');
+  select.value = state.parts.some(part => String(part.id) === previous) ? previous : '';
+  if (dataChanged || select.value !== previous) clearTrace();
+}
+
+function clearTrace() {
+  ++state.traceRequestId;
+  $('#trace-content').innerHTML = '';
+}
+
+async function loadLocationUtilization() {
+  const requestId = ++state.utilizationRequestId;
+  const download = $('#export-utilization');
+  download.disabled = true;
+  try {
+    const report = await api('/api/analytics/location-utilization');
+    if (requestId !== state.utilizationRequestId) return;
+    const select = $('#capacity-location');
+    const previous = select.value;
+    select.innerHTML = '<option value="">选择库位</option>' + report.items.filter(item => item.active).map(item =>
+      '<option value="' + esc(item.id) + '">' + esc(item.code) + ' · ' + esc(item.name) + '</option>').join('');
+    select.value = previous;
+    const rows = report.items.map(item => '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td>' +
+      '<td>' + (item.capacity === null ? '不限制' : number(item.capacity)) + '</td><td>' + number(item.quantity) + '</td><td>' +
+      (item.utilization_pct === null ? '未设置容量' : '<progress max="100" value="' + Math.max(0, Math.min(100, Number(item.utilization_pct))) +
+      '" aria-label="库位利用率"></progress> ' + number(item.utilization_pct) + '%') + '</td><td>' +
+      (item.over_capacity ? '<b class="capacity-risk">超容</b>' : item.near_capacity ? '接近满载' : '正常') + '</td></tr>');
+    $('#utilization-content').innerHTML = '<p class="muted">库位 ' + number(report.totals.location_count) +
+      ' · 超容 ' + number(report.totals.over_capacity_count) + ' · 无容量限制 ' + number(report.totals.unlimited_count) + '</p>' +
+      (rows.length ? batchTable('库位利用率', ['库位', '容量', '当前在库量', '利用率', '状态'], rows) : '<div class="empty-state">暂无库位</div>');
+    download.disabled = !rows.length;
+  } catch (error) {
+    if (requestId === state.utilizationRequestId) renderLoadError('#utilization-content', error.message);
+  }
+}
+
+async function loadTrace() {
+  const requestId = ++state.traceRequestId;
+  const part = $('#trace-part').value;
+  const key = $('#trace-kind').value;
+  const value = $('#trace-value').value.trim();
+  if (!part || !value || !['batch', 'serial'].includes(key)) {
+    renderLoadError('#trace-content', '请选择零部件并填写批次或序列号');
+    return;
+  }
+  $('#trace-content').innerHTML = '<div class="loading-state">正在查询追溯记录…</div>';
+  try {
+    const report = await api('/api/parts/' + encodeURIComponent(part) + '/trace?' + new URLSearchParams({[key]: value}));
+    if (requestId !== state.traceRequestId) return;
+    const labels = {inbound: '入库', outbound: '出库', loss: '损耗', transfer: '调拨', adjustment: '盘点调整',
+      reversal: '盘点冲销', loan: '借出', return: '归还', release: '状态转换', expire: '转为过期', quarantine: '隔离',
+      initial_stock: '期初库存', opening_balance: '历史结转（推导）'};
+    const rows = report.items.map(item => {
+      const loc = item.location ? item.location.code : '—';
+      const route = item.source_location && item.target_location ? item.source_location.code + ' → ' + item.target_location.code : loc;
+      return '<tr><td>' + esc(item.created_at) + '</td><td>' + esc(item.ref_no || '—') + '<small>' + esc(labels[item.kind] || item.kind) +
+        '</small></td><td>' + esc(item.direction) + '</td><td>' + esc(route) + '</td><td>' + esc(item.batch) + '<small>' + esc(item.serial_no) +
+        '</small></td><td>' + number(item.delta) + '</td><td>' + number(item.balance) + '</td><td>' +
+        (item.unit_cost === null ? '—' : money(item.unit_cost)) + '</td></tr>';
+    });
+    $('#trace-content').innerHTML = '<p class="muted">' + esc(report.code) + ' ' + esc(report.name) + ' · 当前在库 ' +
+      number(report.current_quantity) + ' ' + esc(report.unit) + '</p>' +
+      (!report.history_complete ? '<p class="capacity-risk">历史记录不完整，结转数量按当前库存与已记流水差额推导。</p>' : '') +
+      (rows.length ? batchTable('批次序列号追溯时间线', ['时间', '单号 / 类型', '方向', '库位', '批次 / 序列号', '数量变化', '结余', '单位成本'], rows)
+      : '<div class="empty-state">暂无追溯记录</div>');
+  } catch (error) {
+    if (requestId === state.traceRequestId) renderLoadError('#trace-content', error.message);
+  }
 }
 
 async function loadFefo() {
@@ -1054,6 +1131,8 @@ document.addEventListener('click', async (event) => {
   if (retry?.dataset.retry === '#overdue-content') await loadOverdueLoans();
   else if (retry?.dataset.retry === '#expiry-content') await loadExpiryAlerts();
   else if (retry?.dataset.retry === '#fefo-content') await loadFefo();
+  else if (retry?.dataset.retry === '#utilization-content') await loadLocationUtilization();
+  else if (retry?.dataset.retry === '#trace-content') await loadTrace();
   else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
@@ -1070,6 +1149,22 @@ $('#search-input').addEventListener('keydown', async (event) => { if (event.key 
 $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
+$('#utilization-refresh').addEventListener('click', loadLocationUtilization);
+$('#export-utilization').addEventListener('click', () => exportCsv('/api/export/location-utilization.csv', 'location-utilization.csv'));
+$('#trace-form').addEventListener('input', clearTrace);
+$('#trace-form').addEventListener('submit', event => { event.preventDefault(); return loadTrace(); });
+$('#capacity-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  $('#capacity-error').textContent = '';
+  const location = $('#capacity-location').value;
+  const raw = $('#capacity-value').value.trim();
+  if (!location) { $('#capacity-error').textContent = '请选择库位'; return; }
+  try {
+    await api('/api/locations/' + encodeURIComponent(location), {method: 'PUT', body: JSON.stringify({capacity: raw === '' ? null : Number(raw)})});
+    await loadLocationUtilization();
+    showToast('库位容量已保存');
+  } catch (error) { $('#capacity-error').textContent = error.message; }
+});
 $('#alerts-refresh').addEventListener('click', loadAlerts);
 const loadExpiryAlerts = bindDateReport('expiry', '/api/expiry/alerts', 'expiry-alerts.csv', renderExpiryAlerts);
 const loadOverdueLoans = bindDateReport('overdue', '/api/loans/overdue', 'loans-overdue.csv', renderOverdueLoans);
@@ -1209,6 +1304,7 @@ document.addEventListener('click', (event) => {
     renderAccess();
     await loadDashboard();
     await Promise.all([loadTransfers(), loadCounts()]);
+    await loadLocationUtilization();
   } catch (error) {
     $('#connection-label').textContent = '服务未连接';
     $('#footer-status').textContent = error.message;
