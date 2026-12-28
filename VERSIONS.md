@@ -5,7 +5,8 @@
 - v5.1 功能（后端与接口已闭环）：库位父子树与子树筛选、Code128 + 二维码标签独立页 `/labels`、按库位范围/批次生成盘点单及盘盈盘亏调整单生成与冲销、JSON 自定义属性模板及 CSV 导入导出、借出/归还单与逾期预警、补货建议与 `/api/analytics` 周转率/库龄分布。主 SPA 的库位树展开、属性配置页、借还与看板卡片尚未接入；EXE 与发布 zip 未重建。
 - Plus 复审 10 项 P0/P1 全部修复：调拨按扣减明细原样转入（保留批次/序列号/效期/成本/状态）；`stock_items` 唯一键加入 `status` 并建新表迁移、隔离放行独立接口 `/api/stock/release`；过期刷新与合计/version/审计同事务、启动对账自动修复记审计不抛异常；盘点按完整维度建行去掉 `INSERT OR IGNORE`；盘点账面量服务端生成、按 `part_version` 快照校验冲突返回 409；运费分摊持久化 `line_freight`/`line_cost` 6 位小数并守恒；合法 0 均价不回退参考价；显式无效/停用库位返回 400；周转天数按零件出库计算；库龄仅统计在库 `quantity>0` 且清零重入重置 `received_at`。
 - Plus 二次复审（r3）追加修复：普通出库/损耗仅扣 `available` 且拒绝非 available `status` 参数；盘点扣减空批次/空序列号强制精确等值不作通配；过期刷新遇已有 `expired` 同键行时合并数量删源行（运行期与启动均安全）；`stock_items` 重建保留原 `id` 与自增序列；真实 v5.0 旧盘点草稿迁移按真实库存重算账面量并标记 `needs_recount`（`part_version=-1` 作废版本绑定，过账 409）；`receive_batch` 统一识别整单 `location_id`/`location_code`/`location` 并 400 校验；调拨继承原明细 `received_at`（库龄连续）与成本。
-- 测试：`python -X utf8 -m unittest discover -s tests` 实测 73 个测试全部 `OK`（含 `tests/test_v51.py` 15 个、`tests/test_v5_plus_fixes.py` 13 个与 `tests/test_v5_r3_fixes.py` 6 个，无 skip，HTTP 测试在本机 `127.0.0.1` 随机端口通过）。
+- Plus 三次复审（r4）收敛修复：同维度/过期/调拨异价合并按数量加权行成本且总价值守恒；库位 `location_id`/`location_code`/`location` 严格按参数名区分 ID 与数字编码；运费改用最大余数法按 1e-6 单位分配保证非负且严格守恒；盘点过账同一事务先刷新过期再校验快照版本（409 时过期刷新仍已提交）；移动加权均价统一按全部实物在库数量与总成本计算，纯状态转换不扭曲均价、出库按均价结转守恒总成本。
+- 测试：`python -X utf8 -m unittest discover -s tests` 实测 78 个测试全部 `OK`（含 `tests/test_v51.py` 15 个、`tests/test_v5_plus_fixes.py` 13 个、`tests/test_v5_r3_fixes.py` 6 个与 `tests/test_v5_r4_fixes.py` 5 个，无 skip，HTTP 测试在本机 `127.0.0.1` 随机端口通过）。
 
 ## v5.0.0（2026-12-27）
 

@@ -124,7 +124,12 @@ python -X utf8 -m py_compile .\server.py .\external_db.py .\tests\test_app.py .\
 python -X utf8 -m unittest discover -s tests
 ```
 
-当前工作区实测：`Ran 73 tests` → `OK`（含全部 HTTP 测试与二次复审回归 `tests/test_v5_r3_fixes.py`，本机 loopback 可正常绑定 `127.0.0.1` 随机端口，无 skip）。
+当前工作区实测：`Ran 78 tests` → `OK`（含全部 HTTP 测试与复审回归 `tests/test_v5_r3_fixes.py`、`tests/test_v5_r4_fixes.py`，本机 loopback 可正常绑定 `127.0.0.1` 随机端口，无 skip）。
+
+成本与库位口径约定：
+- 零件移动加权均价按**全部实物在库数量与总成本**（含隔离/过期实物）计算；`quarantine` 与 `available` 之间的纯状态转换不改变零件均价和总价值；普通出库只扣 `available` 数量、按当前均价结转成本。`stock_items` 同维度异价合并按数量加权计算行 `unit_cost`（保留浮点精度），过期合并、调拨合并均保证 `quantity*unit_cost` 总价值守恒。
+- 库位入参严格区分字段名：`location_id` 只按 ID，`location_code` 只按编码，`location` 仅在传 int 时按 ID、字符串一律按编码（数字编码如 `'1'` 不会误命中 `id=1`）。
+- 运费分摊采用最大余数法按 `1e-6` 整数单位分配，保证每行非负且总和精确等于总运费。
 
 主要 API：
 
