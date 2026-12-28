@@ -133,7 +133,7 @@
             <div><h2>FEFO 出库建议</h2><p>按今天的库存优先建议先到期的批次。仅供查看，不扣库存。</p></div>
             <form id="fefo-form" class="report-filter">
               <label>零部件<select id="fefo-part" required><option value="">选择零部件</option></select></label>
-              <label>需求数量<input id="fefo-quantity" type="number" min="1" step="1" value="1" required></label>
+              <label>需求数量<input id="fefo-quantity" type="number" min="1" max="9007199254740991" step="1" value="1" required></label>
               <button class="button button-primary" type="submit">查看建议</button>
             </form>
           </div>

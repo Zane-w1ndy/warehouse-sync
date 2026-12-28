@@ -135,6 +135,7 @@ OVERDUE_FORMULA = (
 )
 ANALYTICS_BUCKETS = (("0-30", 0, 30), ("31-90", 31, 90), ("91-180", 91, 180), ("180+", 181, None))
 EXPIRY_PATHS = {"/api/expiry/alerts", "/api/export/expiry-alerts.csv"}
+MAX_FEFO_QUANTITY = 2**53 - 1
 EXPIRY_BUCKETS = ("expired", "d0_30", "d31_60", "d61_90", "ok")
 EXPIRY_FORMULA = (
     "剩余天数 = 效期 − 基准日。只统计当前可用状态且效期有效的库存明细。"
@@ -3268,6 +3269,8 @@ class WarehouseStore:
     def fefo(self, part_id: int, quantity: int) -> dict[str, Any]:
         """按真实入库分层分配，最终按库存单元合并建议，避免重复列示可用量。"""
         quantity = as_int(quantity, "quantity", 1)
+        if quantity > MAX_FEFO_QUANTITY:
+            raise AppError("quantity 超出整数范围")
         today = self._today()
         sql = """
             SELECT s.id AS stock_item_id, s.location_id, l.code AS location_code, l.name AS location_name,

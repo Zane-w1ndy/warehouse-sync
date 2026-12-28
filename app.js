@@ -16,6 +16,7 @@ const state = {
   alerts: null,
   reportDays: 7,
   reportRequestId: 0,
+  dashboardRequestId: 0,
   fefoRequestId: 0,
 };
 const SYNC_INTERVAL_MS = 2000;
@@ -104,7 +105,11 @@ async function handleAuthButton() {
 
 /* ---------------- 仪表盘 ---------------- */
 async function loadDashboard() {
+  const requestId = ++state.dashboardRequestId;
   const data = await api('/api/dashboard?audit_limit=6');
+  // 手动刷新和自动同步共用序号，迟到响应不能写状态或触发附属看板刷新。
+  if (requestId !== state.dashboardRequestId) return;
+  const dataChanged = state.version !== data.version || state.epoch !== (data.epoch || '');
   const summary = data.summary;
   state.summary = summary;
   state.parts = data.parts;
@@ -124,7 +129,7 @@ async function loadDashboard() {
   renderParts();
   renderAudit((data.audit.items || []).slice(0, 5));
   updateWarehouses(summary.warehouses);
-  updateFefoParts();
+  updateFefoParts(dataChanged);
   await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays), loadOverdueLoans(), loadExpiryAlerts()]);
 }
 
@@ -312,13 +317,15 @@ function clearFefo() {
   $('#fefo-content').innerHTML = '';
 }
 
-function updateFefoParts() {
+function updateFefoParts(dataChanged = false) {
   const select = $('#fefo-part');
   const previous = select.value;
-  select.innerHTML = '<option value="">选择零部件</option>' + state.parts.map(part =>
+  const parts = state.parts.filter(part => part.active !== 0 && part.active !== false);
+  select.innerHTML = '<option value="">选择零部件</option>' + parts.map(part =>
     `<option value="${esc(part.id)}">${esc(part.code)} · ${esc(part.name)}</option>`).join('');
-  select.value = previous;
-  clearFefo();
+  select.value = parts.some(part => String(part.id) === previous) ? previous : '';
+  // 同版本重复刷新保留建议和在途查询，数据变化或所选零件失效时才作废。
+  if (dataChanged || select.value !== previous) clearFefo();
 }
 
 async function loadFefo() {

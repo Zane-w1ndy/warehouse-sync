@@ -328,3 +328,79 @@ class ExpiryTests(unittest.TestCase):
                                 input=json.dumps(samples), encoding="utf-8", capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("expiry board OK", result.stdout)
+
+    def run_frontend_race(self, scenario):
+        """在临时库生成前后快照，由 Node 控制真实 app.js 的响应顺序。"""
+        self.inbound("旧批次", 2, 2)
+        samples = dict(dashboardBefore=self.request("/api/dashboard?audit_limit=6"),
+                       reportOld=self.request(ALERTS + "?days=90"))
+        part = self.store.create_part(dict(code="R6-NEW", name="新零件", unit="个", stock=3,
+                                          batch="新批次", expiry_date=on_day(4)))
+        self.assertEqual(part["id"], 2)
+        samples.update(dashboardAfter=self.request("/api/dashboard?audit_limit=6"),
+                       reportNew=self.request(ALERTS + "?days=1&as_of=2032-02-28"),
+                       planNew=self.request("/api/parts/2/fefo?quantity=2"),
+                       planMaximum=self.request("/api/parts/2/fefo?quantity=9007199254740991"))
+        paths = ["/api/locations", "/api/stock", "/api/alerts", "/api/analytics", "/api/reports",
+                 "/api/loans/overdue", ALERTS]
+        samples["responses"] = {path: self.request(path) for path in paths}
+        self.inbound("追加批次", 6, 4, part=part["id"])
+        samples.update(dashboardChanged=self.request("/api/dashboard?audit_limit=6"),
+                       planChanged=self.request("/api/parts/2/fefo?quantity=2"))
+        self.store.add_movement(2, dict(kind="outbound", quantity=7))
+        self.store.delete_part(2)
+        samples["dashboardRemoved"] = self.request("/api/dashboard?audit_limit=6")
+        self.assertEqual([samples[key]["version"] for key in
+                          ("dashboardBefore", "dashboardAfter", "dashboardChanged", "dashboardRemoved")],
+                         [2, 3, 4, 6])
+        result = subprocess.run(["node", str(Path(__file__).with_name("expiry_preview.cjs")), scenario],
+                                input=json.dumps(samples), encoding="utf-8", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("expiry race OK " + scenario, result.stdout)
+
+    def test_dashboard_reverse_responses_preserve_latest_state_and_fefo(self):
+        self.run_frontend_race("dashboard-reverse")
+
+    def test_dashboard_late_response_after_fefo_preserves_plan(self):
+        self.run_frontend_race("dashboard-late-after-fefo")
+
+    def test_expiry_old_success_after_new_success_keeps_latest_board(self):
+        self.run_frontend_race("expiry-success-reverse")
+
+    def test_fefo_old_error_after_new_success_keeps_plan(self):
+        self.run_frontend_race("fefo-error-after-success")
+
+    def test_fefo_inactive_part_invalidates_selection_and_pending_plan(self):
+        self.run_frontend_race("part-inactive")
+
+    def test_fefo_removed_part_invalidates_selection_and_pending_plan(self):
+        self.run_frontend_race("part-removed")
+
+    def test_dashboard_same_version_preserves_fefo_and_pending_request(self):
+        self.run_frontend_race("dashboard-same-version")
+
+    def test_dashboard_data_change_and_restore_invalidate_fefo(self):
+        self.run_frontend_race("dashboard-data-change")
+
+    def test_fefo_quantity_form_maximum_and_exact_rendering(self):
+        self.run_frontend_race("quantity-maximum")
+
+    def test_fefo_quantity_safe_integer_maximum_accepted(self):
+        self.inbound("边界库存", 2, 3)
+        with self.store.connect() as conn:
+            before = list(conn.iterdump())
+            plan = self.request(self.fefo + "?quantity=9007199254740991")
+            self.assertEqual((plan["ok"], plan["requested_quantity"], plan["available_quantity"],
+                              plan["suggested_quantity"], plan["shortfall"]),
+                             (False, 9007199254740991, 3, 3, 9007199254740988))
+            self.assertEqual(list(conn.iterdump()), before)
+
+    def test_fefo_quantity_above_safe_integer_rejected(self):
+        with self.store.connect() as conn:
+            before = list(conn.iterdump())
+            for value in ("9007199254740992", "9007199254740993", "9223372036854775807",
+                          "9223372036854775808"):
+                with self.subTest(quantity=value):
+                    error = self.request(self.fefo + "?quantity=" + value, 400)
+                    self.assertEqual(error, {"error": "quantity 超出整数范围"})
+            self.assertEqual(list(conn.iterdump()), before)
