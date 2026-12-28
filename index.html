@@ -118,10 +118,31 @@
       <section class="page-section" id="reports">
         <div class="section-title"><div><p class="eyebrow">经营分析</p><h2>库存报表</h2></div><div class="report-tabs"><button class="button button-primary report-days" data-days="7">7 天</button><button class="button button-ghost report-days" data-days="30">30 天</button><button class="button button-ghost report-days" data-days="90">90 天</button></div></div>
         <div id="inventory-analytics" class="report-grid"><div class="loading-state">正在分析库存…</div></div>
+        <article id="expiry-board" class="panel">
+          <div class="panel-heading">
+            <div><h2>批次效期预警</h2><p>基准日留空用今天。调整日期可查看当前批次在指定日期的剩余天数。</p></div>
+            <form id="expiry-filter" class="report-filter">
+              <label>基准日<input id="expiry-date" type="date" name="as_of"></label>
+              <label>预警天数<input id="expiry-days" type="number" name="days" min="1" max="3650" step="1" value="90" required></label>
+              <button class="button button-primary" type="submit">查询</button>
+              <button class="button button-ghost" type="button" id="export-expiry" disabled>导出效期 CSV</button>
+            </form>
+          </div>
+          <div id="expiry-content" aria-live="polite"><div class="loading-state">正在加载效期预警…</div></div>
+          <div class="panel-heading fefo-heading">
+            <div><h2>FEFO 出库建议</h2><p>按今天的库存优先建议先到期的批次。仅供查看，不扣库存。</p></div>
+            <form id="fefo-form" class="report-filter">
+              <label>零部件<select id="fefo-part" required><option value="">选择零部件</option></select></label>
+              <label>需求数量<input id="fefo-quantity" type="number" min="1" step="1" value="1" required></label>
+              <button class="button button-primary" type="submit">查看建议</button>
+            </form>
+          </div>
+          <div id="fefo-content" aria-live="polite"></div>
+        </article>
         <article id="overdue-board" class="panel">
           <div class="panel-heading">
             <div><h2>借出逾期看板</h2><p>基准日留空用今天。最少天数填 0 可查看当日到期单。</p></div>
-            <form id="overdue-filter">
+            <form id="overdue-filter" class="report-filter">
               <label>基准日<input id="overdue-date" type="date" name="as_of"></label>
               <label>最少逾期天数<input id="overdue-days" type="number" name="days" min="0" step="1" value="1" required></label>
               <button class="button button-primary" type="submit">查询</button>
@@ -142,7 +163,7 @@
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v5.6.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v5.7.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 

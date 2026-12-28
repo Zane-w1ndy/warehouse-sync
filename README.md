@@ -1,6 +1,37 @@
-# 仓库同步系统 · Warehouse Sync v5.6.0（开发版）
+# 仓库同步系统 · Warehouse Sync v5.7.0（开发版）
 
 > 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗、调拨或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
+
+## v5.7.0 批次效期预警与 FEFO 出库建议
+
+打开「报表 → 批次效期预警」，选择基准日和预警天数后点击「查询」。五张卡片显示每组的明细条数和数量，表格按效期从早到晚排列。展开「按零部件汇总」或「按库位汇总」可查看最早效期、数量合计和预警数量。这里的窗口独立于报表的 7、30、90 天切换与借出逾期筛选。
+
+点击某一行的「FEFO」可查看该零件在**所有可用库位**的出库建议。也可以直接在「FEFO 出库建议」选择零件并填写需求数量，即使所有批次都未填写效期也能查询。建议按服务器当天计算，预警基准日不会改变出库顺序。查看建议不会预留、扣减库存或登记流水。
+
+### 批次效期接口
+
+- `GET /api/expiry/alerts?as_of=2032-02-29&days=90` 的 `as_of` 默认服务器当天，必须为有效的 `YYYY-MM-DD` 日期。`days` 默认 90，接受 1 至 3650 的整数。空值、非法值、重复指定同一参数都返回 400 和 `error`。日期只用于计算当前库存的剩余天数，无法还原历史库存。
+- 仅取启用零件和启用库位中 `stock_items.quantity > 0` 且 `status=available` 的明细。排除 `quarantine` 与 `expired` 状态。借出由 `loans` 的 `open / partial / returned` 记录进度，借出时已经从库存扣减，归还后按实际回库量参与计算。预警跳过空白或无效效期。新接口不调用库存刷新逻辑，已被系统转成 `expired` 状态的库存不会再次计入预警。
+- `items` 每个库存单元一行，含零件、规格、库位、批次、序列号、效期、数量、剩余天数 `days_remaining`、分级 `bucket` 和预警标记 `alert`。依次按效期、零件编码、库位编码、库存单元 ID 升序排列。与借出看板一样返回完整清单。
+- `buckets` 始终包含下表五组，每组有 `count` 和 `quantity`。`by_part`、`by_location`、`totals` 同时提供总条数、总数量、预警条数 `alert_count` 和预警数量 `alert_quantity`。两个分组列表另含最早效期 `earliest_expiry`。无数据时列表为空，各计数和数量为 0。跨单位合计直接相加，不作单位换算。
+
+| 分级 | 剩余天数（效期减基准日） |
+| --- | --- |
+| `expired` | 小于 0，表示当前仍标为可用的明细在基准日已过期 |
+| `d0_30` | 窗口内的 0 至 30 天，含当天 |
+| `d31_60` | 窗口内的 31 至 60 天 |
+| `d61_90` | 窗口内的 61 至 90 天 |
+| `ok` | 其他明细，包括窗口外和超过 90 天的明细 |
+
+`alert` 在剩余天数小于或等于 `days` 时为真，包含基准日已过期的明细。为保持五组的天数含义固定，窗口超过 90 天时，第 91 天到窗口末日仍归 `ok`，在页面标为「其他 · 窗口内」，计入预警总数。例如 `days=120` 时，第 120 天预警，第 121 天不预警。
+
+### 出库建议与导出
+
+- `GET /api/parts/1/fefo?quantity=5` 需要一个正整数需求量。非法 ID 或数量返回 400，零件不存在或已停用返回 404。沿用库存状态筛选，并排除有效日期早于服务器当天的明细。当天到期的仍可建议。有效日期升序，空白或无效日期统一排在最后，异常日期标记 `invalid_expiry=true`，出库前请核对。已隔离的异常明细仍排除。
+- 同效期按剩余入库层的时间、库位编码、库存单元 ID 升序，缺失入库时间的排在有时间的之后。分配后将同一库存单元合并为一行。`items` 只列建议量大于 0 的批次，每行含库位、批次、序列号、效期、可用量 `available_quantity` 和建议出库量 `suggested_quantity`。
+- 成功计算均返回 HTTP 200。`requested_quantity` 是需求量，`available_quantity` 是该零件全部候选库存量。库存不足时仍给出可满足的方案，`ok=false`，`shortfall` 为缺口。无库存时 `items=[]`，缺口等于需求量。
+- `GET /api/export/expiry-alerts.csv` 与预警接口共用查询条件和排序。点击「导出效期 CSV」将按已查询的基准日和天数重新读取库存，含所有分组及「是否预警」列。文件名固定为 `expiry-alerts.csv`，含 UTF-8 BOM，沿用公式防护，对可能触发公式的文本加单引号。
+- 三个 GET 与现有库存报表和借出清单一样可在管理锁定时读取。库存写操作沿用原权限校验。
 
 ## v5.6.0 借出逾期看板
 
@@ -133,7 +164,7 @@ python -X utf8 -m py_compile .\server.py .\external_db.py .\tests\test_app.py .\
 python -X utf8 -m unittest discover -s tests
 ```
 
-当前工作区实测：`Ran 82 tests` → `OK`（含全部 HTTP 测试与复审回归 `tests/test_v5_r3_fixes.py`、`tests/test_v5_r4_fixes.py`、`tests/test_v5_final_p1.py`，本机 loopback 可正常绑定 `127.0.0.1` 随机端口，无 skip）。
+v5.7.0 全量实测 `Ran 210 tests`，结果 `OK`。新增的 `tests/test_expiry.py` 使用临时 SQLite 库，前端交互测试通过 Node.js 运行 `tests/expiry_preview.cjs`。本次环境的回环连接被拒绝，HTTP 夹具改用进程内字节流。可在允许回环连接的环境设置 `WAREHOUSE_REQUIRE_TCP=1` 验证真实 TCP。
 
 成本与库位口径约定：
 - 零件移动加权均价按**全部实物在库数量与总成本**（含隔离/过期实物）计算；`quarantine` 与 `available` 之间的纯状态转换不改变零件均价和总价值；普通出库只扣 `available` 数量、按当前均价结转成本。`stock_items` 同维度异价合并按数量加权计算行 `unit_cost`（保留浮点精度），过期合并、调拨合并均保证 `quantity*unit_cost` 总价值守恒；期初明细与旧表迁移/存量 `unit_cost` 为 NULL 的明细均写入或回填有效成本：启动回填按零件采用残值法 `(avg_cost*stock - 已知明细总成本) / 缺失明细总数量`（残值为负的异常数据回退非负均价并记审计），保证明细总价值与零件账面总价值一致；合并遇 NULL 时同样按零件当前移动加权均价参与加权，绝不直接套用另一方单价。
@@ -162,6 +193,7 @@ python -X utf8 -m unittest discover -s tests
 - 看板与补货：`GET /api/analytics?days=30`（周转率与库龄分布）、`GET /api/replenishment?days=30&cover_days=30`
 - `GET /api/counts`、`POST /api/counts`、`GET /api/counts/{id}`、`POST /api/counts/{id}/post`、`POST /api/counts/{id}/reverse` 盘点单
 - `GET /api/alerts`、`POST /api/watch-list`、`DELETE /api/watch-list/{part_id}` 预警与关注清单
+- `GET /api/expiry/alerts`、`GET /api/export/expiry-alerts.csv` 批次效期预警与导出，`GET /api/parts/{id}/fefo?quantity=N` 先到期先出建议
 - `GET /api/scan?code=...` 扫码解析
 - `GET /api/reports?days=7|30|90` 经营报表
 - `GET /api/audit?limit=20&offset=0&action=` 分页 + 按类型筛选的审计日志

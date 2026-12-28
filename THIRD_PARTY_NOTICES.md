@@ -7,3 +7,8 @@
 - GreaterWMS，Apache License 2.0，https://github.com/GreaterWMS/GreaterWMS
 
 本项目运行时只使用 Python 标准库和 SQLite，没有新增第三方运行时依赖。
+
+## v5.7.0 设计参考
+
+- InvenTree（MIT License）仅借鉴批次、效期跟踪与先到期先出（FEFO）的思路，未复制代码。
+- GreaterWMS（Apache License 2.0）仅借鉴效期分级预警看板的思路，未复制代码。

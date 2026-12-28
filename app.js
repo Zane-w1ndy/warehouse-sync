@@ -16,8 +16,7 @@ const state = {
   alerts: null,
   reportDays: 7,
   reportRequestId: 0,
-  overdueQuery: 'days=1',
-  overdueRequestId: 0,
+  fefoRequestId: 0,
 };
 const SYNC_INTERVAL_MS = 2000;
 const $ = (selector) => document.querySelector(selector);
@@ -125,7 +124,8 @@ async function loadDashboard() {
   renderParts();
   renderAudit((data.audit.items || []).slice(0, 5));
   updateWarehouses(summary.warehouses);
-  await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays), loadOverdueLoans()]);
+  updateFefoParts();
+  await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays), loadOverdueLoans(), loadExpiryAlerts()]);
 }
 
 function renderLoadError(selector, message) {
@@ -233,11 +233,113 @@ function renderInventoryAnalytics({ abc, inventory_concentration: concentration,
     </article>`;
 }
 
-function overdueQuery() {
-  const params = new URLSearchParams({ days: $('#overdue-days').value });
-  const date = $('#overdue-date').value;
-  if (date) params.set('as_of', date);
-  return params.toString();
+// 两个日期看板独立保存已提交的条件。自动同步时不提交用户还在编辑的筛选值。
+function bindDateReport(prefix, path, filename, render) {
+  const form = $(`#${prefix}-filter`);
+  const download = $(`#export-${prefix}`);
+  let query = null;
+  let latest = 0;
+  function currentQuery() {
+    const params = new URLSearchParams({ days: $(`#${prefix}-days`).value });
+    const date = $(`#${prefix}-date`).value;
+    if (date) params.set('as_of', date);
+    return params.toString();
+  }
+  async function load() {
+    const requestId = ++latest;
+    if (query === null) query = currentQuery();
+    download.disabled = true;
+    try {
+      const report = await api(`${path}?${query}`);
+      if (requestId !== latest) return;
+      render(report);
+      // 将“今天”固定成服务端返回的日期，避免跨日导出与看板条件不同。
+      download.dataset.query = new URLSearchParams({ days: report.days, as_of: report.as_of }).toString();
+      download.disabled = !report.items.length || currentQuery() !== query;
+    } catch (error) {
+      if (requestId === latest) renderLoadError(`#${prefix}-content`, error.message);
+    }
+  }
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    query = currentQuery();
+    load();
+  });
+  form.addEventListener('input', () => { download.disabled = true; });
+  download.addEventListener('click', () => exportCsv(`/api/export/${filename}?${download.dataset.query}`, filename));
+  return load;
+}
+
+const EXPIRY_LABELS = { expired: '已过期', d0_30: '0–30 天', d31_60: '31–60 天', d61_90: '61–90 天', ok: '其他' };
+
+function batchTable(title, columns, rows) {
+  return `<div class="batch-scroll" tabindex="0"><table aria-label="${esc(title)}">
+    <thead><tr>${columns.map(label => `<th scope="col">${esc(label)}</th>`).join('')}</tr></thead>
+    <tbody>${rows.join('')}</tbody></table></div>`;
+}
+
+function batchCells(item) {
+  return `<td>${esc(item.location_code)}<small>${esc(item.location_name)}</small></td>
+    <td>${esc(item.batch || '—')}</td><td>${esc(item.serial_no || '—')}</td>
+    <td>${esc(item.expiry_date || '未填')}${item.invalid_expiry ? '<small class="expiry-risk">日期无效，请核对</small>' : ''}</td>`;
+}
+
+function renderExpiryAlerts({ as_of, days, items, buckets, totals, by_part, by_location, formula }) {
+  const cards = Object.entries(EXPIRY_LABELS).map(([key, label]) => `
+    <div class="${key}">${label}<strong>${number(buckets[key].count)} 条</strong>数量 ${number(buckets[key].quantity)}</div>`);
+  const summary = (title, groups, byPart) => `<details><summary>${title}（${number(groups.length)}）</summary>
+    ${batchTable(title, [byPart ? '零部件' : '库位', '最早效期', '明细条数', '数量合计', '预警条数', '预警数量'],
+      groups.map(g => `<tr><td>${esc(byPart ? g.code : g.location_code)}<small>${esc(byPart ? g.name : g.location_name)}</small></td>
+        <td>${esc(g.earliest_expiry)}</td><td>${number(g.count)}</td><td>${number(g.quantity)}</td>
+        <td>${number(g.alert_count)}</td><td>${number(g.alert_quantity)}</td></tr>`))}</details>`;
+  const details = items.length ? batchTable('批次效期明细',
+    ['零部件 / 规格', '库位', '批次', '序列号', '效期', '数量', '剩余天数', '分级', '出库建议'],
+    items.map(item => `<tr><td><b>${esc(item.code)}</b><small>${esc(item.name)} · ${esc(item.spec || '—')}</small></td>
+      ${batchCells(item)}<td>${number(item.quantity)} ${esc(item.unit)}</td><td>${number(item.days_remaining)}</td>
+      <td class="${item.alert ? 'expiry-risk' : ''}">${esc(EXPIRY_LABELS[item.bucket])}${item.alert && item.bucket === 'ok' ? ' · 窗口内' : ''}</td>
+      <td><button type="button" class="button button-ghost" data-fefo="${esc(item.part_id)}">FEFO</button></td></tr>`))
+    : '<div class="empty-state">暂无有效期可统计的可用库存</div>';
+  $('#expiry-content').innerHTML = `
+    <div class="expiry-metrics">${cards.join('')}</div>
+    <p class="muted">基准日 ${esc(as_of)} · 窗口 ${number(days)} 天 · 共 ${number(totals.count)} 条，数量 ${number(totals.quantity)}
+      · <b>预警 ${number(totals.alert_count)} 条，数量 ${number(totals.alert_quantity)}</b></p>
+    ${details}<p class="muted">${esc(formula)}</p>
+    ${items.length ? summary('按零部件汇总', by_part, true) + summary('按库位汇总', by_location, false) : ''}`;
+}
+
+function clearFefo() {
+  ++state.fefoRequestId;
+  $('#fefo-content').innerHTML = '';
+}
+
+function updateFefoParts() {
+  const select = $('#fefo-part');
+  const previous = select.value;
+  select.innerHTML = '<option value="">选择零部件</option>' + state.parts.map(part =>
+    `<option value="${esc(part.id)}">${esc(part.code)} · ${esc(part.name)}</option>`).join('');
+  select.value = previous;
+  clearFefo();
+}
+
+async function loadFefo() {
+  const requestId = ++state.fefoRequestId;
+  const part = $('#fefo-part').value;
+  const params = new URLSearchParams({ quantity: $('#fefo-quantity').value });
+  const content = $('#fefo-content');
+  content.innerHTML = '<div class="loading-state">正在计算批次建议…</div>';
+  try {
+    const plan = await api(`/api/parts/${encodeURIComponent(part)}/fefo?${params}`);
+    if (requestId !== state.fefoRequestId) return;
+    const result = plan.ok ? '需求可满足' : `<b class="expiry-risk">库存不足，缺口 ${number(plan.shortfall)} ${esc(plan.unit)}</b>`;
+    const rows = plan.items.map(item => `<tr>${batchCells(item)}<td>${number(item.available_quantity)}</td>
+      <td><b>${number(item.suggested_quantity)}</b></td></tr>`);
+    content.innerHTML = `<p class="muted">${esc(plan.as_of)} · ${esc(plan.code)} ${esc(plan.name)} · 需求 ${number(plan.requested_quantity)}
+      · 可用 ${number(plan.available_quantity)} · 建议出库 ${number(plan.suggested_quantity)} ${esc(plan.unit)} · ${result}</p>
+      ${rows.length ? batchTable('FEFO 出库建议', ['库位', '批次', '序列号', '效期', '可用量', '建议出库量'], rows)
+        : '<div class="empty-state">暂无可用批次</div>'}`;
+  } catch (error) {
+    if (requestId === state.fefoRequestId) renderLoadError('#fefo-content', error.message);
+  }
 }
 
 function renderOverdueLoans({ as_of, days, items, by_borrower, totals, formula }) {
@@ -273,22 +375,6 @@ function renderOverdueLoans({ as_of, days, items, by_borrower, totals, formula }
     <p class="muted">基准日 ${esc(as_of)} · 至少 ${number(days)} 天 · 按最早到期日排序</p>
     ${reminders || '<div class="empty-state">当前条件下暂无待催还借出单</div>'}
     <p class="muted overdue-formula">${esc(formula)}</p>`;
-}
-
-async function loadOverdueLoans() {
-  const requestId = ++state.overdueRequestId;
-  const download = $('#export-overdue');
-  download.disabled = true;
-  try {
-    const report = await api(`/api/loans/overdue?${state.overdueQuery}`);
-    if (requestId !== state.overdueRequestId) return;
-    renderOverdueLoans(report);
-    // 将“今天”固定成服务端返回的日期，避免跨日导出与看板条件不同。
-    download.dataset.query = new URLSearchParams({ days: report.days, as_of: report.as_of }).toString();
-    download.disabled = !report.items.length || overdueQuery() !== state.overdueQuery;
-  } catch (error) {
-    if (requestId === state.overdueRequestId) renderLoadError('#overdue-content', error.message);
-  }
 }
 
 async function loadInventoryAnalytics(days, requestId) {
@@ -959,6 +1045,8 @@ document.addEventListener('click', async (event) => {
   }
   if (reverseCount && confirm('确定冲销这张盘点单吗？原盘点差异会生成反向流水。')) { try { await api(`/api/counts/${reverseCount.dataset.countReverse}/reverse`, { method: 'POST', body: '{}' }); showToast('盘点单已冲销'); await loadDashboard(); await loadCounts(); } catch (error) { showToast(error.message, true); } }
   if (retry?.dataset.retry === '#overdue-content') await loadOverdueLoans();
+  else if (retry?.dataset.retry === '#expiry-content') await loadExpiryAlerts();
+  else if (retry?.dataset.retry === '#fefo-content') await loadFefo();
   else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
@@ -976,14 +1064,20 @@ $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
 $('#alerts-refresh').addEventListener('click', loadAlerts);
-$('#overdue-filter').addEventListener('submit', (event) => {
+const loadExpiryAlerts = bindDateReport('expiry', '/api/expiry/alerts', 'expiry-alerts.csv', renderExpiryAlerts);
+const loadOverdueLoans = bindDateReport('overdue', '/api/loans/overdue', 'loans-overdue.csv', renderOverdueLoans);
+$('#fefo-form').addEventListener('input', clearFefo);
+$('#fefo-form').addEventListener('submit', (event) => {
   event.preventDefault();
-  state.overdueQuery = overdueQuery();
-  loadOverdueLoans();
+  loadFefo();
 });
-$('#overdue-filter').addEventListener('input', () => { $('#export-overdue').disabled = true; });
-$('#export-overdue').addEventListener('click', (event) => {
-  exportCsv(`/api/export/loans-overdue.csv?${event.currentTarget.dataset.query}`, 'loans-overdue.csv');
+$('#expiry-content').addEventListener('click', (event) => {
+  const button = event.target.closest('[data-fefo]');
+  if (!button) return;
+  clearFefo();
+  $('#fefo-part').value = button.dataset.fefo;
+  $('#fefo-quantity').focus();
+  $('#fefo-form').requestSubmit();
 });
 document.querySelectorAll('.report-days').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('.report-days').forEach((item) => item.className = item === button ? 'button button-primary report-days' : 'button button-ghost report-days'); loadReports(Number(button.dataset.days)); }));
 $('#settings-external').addEventListener('click', openExternal);

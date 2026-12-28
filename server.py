@@ -45,7 +45,7 @@ import external_db
 from external_db import AppError, EXTERNAL_FIELDS, FIELD_LABELS
 
 
-APP_VERSION = "5.6.0"
+APP_VERSION = "5.7.0"
 SCHEMA_VERSION = 5
 SCHEMA_REVISION = "5.1"
 BASE_DIR = Path(__file__).resolve().parent
@@ -134,6 +134,17 @@ OVERDUE_FORMULA = (
     "仅统计当前未还量，按借出明细逐项减去已还量，每单只计一次。无明细的旧单按单据余额列示。"
 )
 ANALYTICS_BUCKETS = (("0-30", 0, 30), ("31-90", 31, 90), ("91-180", 91, 180), ("180+", 181, None))
+EXPIRY_PATHS = {"/api/expiry/alerts", "/api/export/expiry-alerts.csv"}
+EXPIRY_BUCKETS = ("expired", "d0_30", "d31_60", "d61_90", "ok")
+EXPIRY_FORMULA = (
+    "剩余天数 = 效期 − 基准日。只统计当前可用状态且效期有效的库存明细。"
+    "预警含已过期及窗口内到期的明细。窗口外或超过 90 天归入其他，超过 90 天仍按窗口判断是否预警。"
+)
+# 借出时已从库存单元扣除实物。这里不能调用会刷新过期状态的库存分布查询。
+AVAILABLE_BATCHES_SQL = """
+    FROM stock_items s JOIN parts p ON p.id=s.part_id JOIN locations l ON l.id=s.location_id
+    WHERE p.active=1 AND l.active=1 AND s.status='available' AND s.quantity>0
+"""
 
 
 class ConflictError(AppError):
@@ -3170,11 +3181,15 @@ class WarehouseStore:
             details.append(loan)
         return details
 
-    def overdue_loans(self, as_of: str | None = None, days: int = 1) -> dict[str, Any]:
+    def _report_date(self, as_of: str | None) -> str:
         if as_of is None:
-            as_of = self._today()
+            return self._today()
         if not as_of or not self._valid_expiry(as_of):
             raise AppError("as_of 必须是 YYYY-MM-DD 格式的日期")
+        return as_of
+
+    def overdue_loans(self, as_of: str | None = None, days: int = 1) -> dict[str, Any]:
+        as_of = self._report_date(as_of)
         days = as_int(days, "days")
         with self.connect() as connection:
             items = self._overdue_details_conn(connection, date.fromisoformat(as_of), days)
@@ -3194,6 +3209,104 @@ class WarehouseStore:
                        "remaining": sum(item["remaining"] for item in items),
                        "max_days_overdue": items[0]["days_overdue"] if items else 0},
             "formula": OVERDUE_FORMULA,
+        }
+
+    @staticmethod
+    def _expiry_bucket(remaining: int, days: int) -> str:
+        if remaining < 0:
+            return "expired"
+        if remaining > days or remaining > 90:
+            return "ok"
+        if remaining <= 30:
+            return "d0_30"
+        return "d31_60" if remaining <= 60 else "d61_90"
+
+    def expiry_alerts(self, as_of: str | None = None, days: int = 90) -> dict[str, Any]:
+        baseline = date.fromisoformat(self._report_date(as_of))
+        days = as_int(days, "days", 1)
+        if days > 3650:
+            raise AppError("days 不能超过 3650")
+        items = []
+        buckets = {key: {"count": 0, "quantity": 0} for key in EXPIRY_BUCKETS}
+        totals = {"count": 0, "quantity": 0, "alert_count": 0, "alert_quantity": 0}
+        parts, locations = {}, {}
+        sql = """
+            SELECT s.id AS stock_item_id, s.part_id, p.code, p.name, p.spec, p.unit,
+                   s.location_id, l.code AS location_code, l.name AS location_name,
+                   s.batch, s.serial_no, s.expiry_date, s.quantity
+        """ + AVAILABLE_BATCHES_SQL + " AND s.expiry_date<>'' ORDER BY s.expiry_date, p.code, l.code, s.id"
+        with self.connect() as connection:
+            for row in connection.execute(sql):
+                if not self._valid_expiry(row["expiry_date"]):
+                    continue
+                remaining = (date.fromisoformat(row["expiry_date"]) - baseline).days
+                bucket = self._expiry_bucket(remaining, days)
+                alert = remaining <= days
+                items.append(dict(row, days_remaining=remaining, bucket=bucket, alert=alert))
+                buckets[bucket]["count"] += 1
+                buckets[bucket]["quantity"] += row["quantity"]
+                # 查询已按效期排序，各组第一行即最早效期。
+                for groups, key, fields in (
+                    (parts, "part_id", ("part_id", "code", "name", "spec", "unit")),
+                    (locations, "location_id", ("location_id", "location_code", "location_name")),
+                ):
+                    if row[key] not in groups:
+                        groups[row[key]] = {**{k: row[k] for k in fields}, "earliest_expiry": row["expiry_date"],
+                                            "count": 0, "quantity": 0, "alert_count": 0, "alert_quantity": 0}
+                for group in (totals, parts[row["part_id"]], locations[row["location_id"]]):
+                    group["count"] += 1
+                    group["quantity"] += row["quantity"]
+                    if alert:
+                        group["alert_count"] += 1
+                        group["alert_quantity"] += row["quantity"]
+        return {
+            "as_of": baseline.isoformat(), "days": days, "items": items, "buckets": buckets,
+            "by_part": list(parts.values()), "by_location": list(locations.values()),
+            "totals": totals, "formula": EXPIRY_FORMULA,
+        }
+
+    def fefo(self, part_id: int, quantity: int) -> dict[str, Any]:
+        """按真实入库分层分配，最终按库存单元合并建议，避免重复列示可用量。"""
+        quantity = as_int(quantity, "quantity", 1)
+        today = self._today()
+        sql = """
+            SELECT s.id AS stock_item_id, s.location_id, l.code AS location_code, l.name AS location_name,
+                   s.batch, s.serial_no, s.expiry_date, s.quantity, s.received_at, s.receipt_layers
+        """ + AVAILABLE_BATCHES_SQL + " AND s.part_id=?"
+        layers = []
+        available = 0
+        with self.connect() as connection:
+            connection.execute("BEGIN")
+            part = self._get_part_row(connection, part_id)
+            for row in connection.execute(sql, (part["id"],)):
+                expiry = row["expiry_date"] if self._valid_expiry(row["expiry_date"]) else ""
+                if expiry and expiry < today:
+                    continue
+                available += row["quantity"]
+                for stamp, qty in self._receipt_layers(row):
+                    order = (not expiry, expiry, not stamp, stamp, row["location_code"], row["stock_item_id"])
+                    layers.append((order, row, qty))
+
+        remaining = quantity
+        suggestions = {}
+        for _, row, qty in sorted(layers, key=lambda layer: layer[0]):
+            if not remaining:
+                break
+            key = row["stock_item_id"]
+            if key not in suggestions:
+                item = dict(row)
+                del item["receipt_layers"]
+                item["available_quantity"] = item.pop("quantity")
+                item["suggested_quantity"] = 0
+                item["invalid_expiry"] = not self._valid_expiry(item["expiry_date"])
+                suggestions[key] = item
+            take = min(remaining, qty)
+            suggestions[key]["suggested_quantity"] += take
+            remaining -= take
+        return {
+            "as_of": today, "part_id": part["id"], "code": part["code"], "name": part["name"], "unit": part["unit"],
+            "ok": remaining == 0, "requested_quantity": quantity, "available_quantity": available,
+            "suggested_quantity": quantity - remaining, "shortfall": remaining, "items": list(suggestions.values()),
         }
 
     # ------------------------------------------------------------------
@@ -4391,6 +4504,21 @@ class WarehouseStore:
             ]))
         return output.getvalue()
 
+    def export_expiry_alerts_csv(self, as_of: str | None = None, days: int = 90) -> str:
+        report = self.expiry_alerts(as_of, days)
+        output = io.StringIO()
+        writer = csv.writer(output, lineterminator="\r\n")
+        writer.writerow(["基准日", "预警天数", "零部件编码", "零部件名称", "规格", "库位编码", "库位名称",
+                         "批次", "序列号", "效期", "数量", "单位", "剩余天数", "分级", "是否预警"])
+        for item in report["items"]:
+            writer.writerow(map(self._csv_safe_cell, [
+                report["as_of"], report["days"], item["code"], item["name"], item["spec"],
+                item["location_code"], item["location_name"], item["batch"], item["serial_no"],
+                item["expiry_date"], item["quantity"], item["unit"], item["days_remaining"],
+                item["bucket"], "是" if item["alert"] else "否",
+            ]))
+        return output.getvalue()
+
     def export_parts_csv(self) -> str:
         output = io.StringIO()
         writer = csv.writer(output, lineterminator="\r\n")
@@ -4847,7 +4975,8 @@ class WarehouseHandler(BaseHTTPRequestHandler):
 
     def route(self) -> tuple[str, list[str], dict[str, list[str]]]:
         parsed = urlparse(self.path)
-        query = parse_qs(parsed.query, keep_blank_values=parsed.path in OVERDUE_PATHS)
+        keep_blanks = parsed.path in OVERDUE_PATHS or parsed.path in EXPIRY_PATHS or parsed.path.rstrip("/").endswith("/fefo")
+        query = parse_qs(parsed.query, keep_blank_values=keep_blanks)
         return parsed.path, [part for part in parsed.path.strip("/").split("/") if part], query
 
     def handle_error(self, error: Exception) -> None:
@@ -4918,18 +5047,27 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                 overdue_only = (query.get("overdue") or [""])[0].lower() in {"1", "true", "yes"}
                 self.send_json({"items": self.store.list_loans(status, overdue_only)})
                 return
-            if path in OVERDUE_PATHS:
+            if path in OVERDUE_PATHS or path in EXPIRY_PATHS:
                 if any(len(query.get(key, [])) > 1 for key in ("as_of", "days")):
                     raise AppError("as_of 和 days 各只能指定一次")
+                expiry = path in EXPIRY_PATHS
                 as_of = query.get("as_of", [None])[0]
-                days = query.get("days", [1])[0]
+                days = query.get("days", [90 if expiry else 1])[0]
                 if path.endswith(".csv"):
-                    text = self.store.export_overdue_loans_csv(as_of, days)
+                    export = self.store.export_expiry_alerts_csv if expiry else self.store.export_overdue_loans_csv
+                    text = export(as_of, days)
+                    filename = "expiry-alerts.csv" if expiry else "loans-overdue.csv"
                     self.send_bytes(text.encode("utf-8-sig"), "text/csv; charset=utf-8", extra_headers={
-                        "Content-Disposition": 'attachment; filename="loans-overdue.csv"',
+                        "Content-Disposition": f'attachment; filename="{filename}"',
                     })
                 else:
-                    self.send_json(self.store.overdue_loans(as_of, days))
+                    report = self.store.expiry_alerts if expiry else self.store.overdue_loans
+                    self.send_json(report(as_of, days))
+                return
+            if len(segments) == 4 and segments[:2] == ["api", "parts"] and segments[3] == "fefo":
+                if len(query.get("quantity", [])) != 1:
+                    raise AppError("quantity 必须指定一次")
+                self.send_json(self.store.fefo(as_int(segments[2], "part_id", 1), query["quantity"][0]))
                 return
             if len(segments) == 3 and segments[0:2] == ["api", "loans"]:
                 self.send_json(self.store.get_loan(as_int(segments[2], "loan_id", 1)))

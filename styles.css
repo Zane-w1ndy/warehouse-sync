@@ -68,15 +68,33 @@
 #inventory-analytics .data-row b{overflow-wrap:anywhere}
 #inventory-analytics .data-row small{white-space:normal;font-size:11px}
 #inventory-analytics .data-row strong{font-variant-numeric:tabular-nums}
-#overdue-board{margin-bottom:17px}
-#overdue-board .panel-heading,#overdue-filter{flex-wrap:wrap;align-items:flex-end;gap:12px}
-#overdue-filter{display:flex;gap:8px}
-#overdue-filter label{font-size:11px;color:#5d6b80;font-weight:650}
-#overdue-filter input{display:block;height:38px;margin-top:5px;border:1px solid var(--line);border-radius:9px;padding:0 10px;color:var(--ink);font:inherit;background:var(--card)}
-#overdue-days{width:100px}
-.overdue-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:0 0 20px}
-.overdue-metrics div{background:var(--bg);border-radius:10px;padding:12px;color:#5d6b80;font-size:12px}
-.overdue-metrics strong{display:block;font-size:21px;margin-top:6px;color:var(--ink);font-variant-numeric:tabular-nums}
+#overdue-board,#expiry-board{margin-bottom:17px;overflow-wrap:anywhere}
+#overdue-board .panel-heading,#expiry-board .panel-heading,.report-filter{flex-wrap:wrap;align-items:flex-end;gap:12px}
+.report-filter{display:flex;gap:8px}
+.report-filter label{font-size:11px;color:#5d6b80;font-weight:650;min-width:0}
+.report-filter input,.report-filter select{display:block;height:38px;margin-top:5px;border:1px solid var(--line);border-radius:9px;padding:0 10px;color:var(--ink);font:inherit;background:var(--card)}
+.report-filter input[type=number]{width:100px}
+#fefo-part{width:220px}
+.overdue-metrics,.expiry-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:0 0 20px}
+.overdue-metrics div,.expiry-metrics div{background:var(--bg);border-radius:10px;padding:12px;color:#5d6b80;font-size:12px}
+.overdue-metrics strong,.expiry-metrics strong{display:block;font-size:21px;margin-top:6px;color:var(--ink);font-variant-numeric:tabular-nums}
+.expiry-metrics{grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:12px}
+.expiry-metrics strong{margin:5px 0}
+.expiry-metrics .expired{background:#fff0f0}
+.expiry-metrics .expired strong,#expiry-board .expiry-risk{color:#ae3846}
+.expiry-metrics .d0_30{background:#fff3df}
+.expiry-metrics .d31_60{background:#fffae8}
+.expiry-metrics .d61_90{background:var(--blue-soft)}
+#expiry-board summary{font-size:13px;color:var(--blue);cursor:pointer;padding:8px 0}
+.batch-scroll{max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:12px;margin-bottom:12px}
+.batch-scroll table{border-collapse:collapse;width:100%;font-size:12px;text-align:left;font-variant-numeric:tabular-nums}
+.batch-scroll th{position:sticky;top:0;background:#f7f9fc;color:#52647c;white-space:nowrap;z-index:1}
+.batch-scroll th,.batch-scroll td{padding:10px 12px;border-bottom:1px solid var(--line)}
+.batch-scroll td{min-width:76px;max-width:220px;line-height:1.6;color:#4a5568}
+.batch-scroll td:first-child{min-width:135px}
+.batch-scroll td small{display:block;color:#65728a;font-size:11px}
+.batch-scroll .button{height:30px;padding:0 10px;color:var(--blue);font-size:11px}
+#expiry-board .fefo-heading{border-top:1px solid var(--line);padding-top:18px;margin:12px 0}
 #overdue-content{overflow-wrap:anywhere}
 #overdue-content h3{font-size:14px;margin:0 0 5px}
 #overdue-content details{border-top:1px solid var(--line)}
@@ -86,11 +104,11 @@
 #overdue-content .overdue-amount small{color:#b4434a}
 .overdue-formula{margin:12px 0 0}
 @media(max-width:720px){
-  .overdue-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
-  #overdue-filter{display:grid;grid-template-columns:1fr 1fr;width:100%}
-  #overdue-filter input{width:100%;min-width:0}
-  #overdue-filter label{min-width:0}
-  #overdue-filter .button{padding:0 5px;font-size:12px}
+  .overdue-metrics,.expiry-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .expiry-metrics .ok,#fefo-form label:first-child{grid-column:1/-1}
+  .report-filter{display:grid;grid-template-columns:1fr 1fr;width:100%}
+  .report-filter input,.report-filter input[type=number],#fefo-part{width:100%;min-width:0}
+  .report-filter .button{padding:0 5px;font-size:12px}
 }
 .nav-item{position:relative}.nav-badge{margin-left:auto;min-width:20px;text-align:center;border-radius:20px;padding:2px 5px;background:#fff0f0;color:var(--red);font-size:10px}.alert-pill{border-radius:20px;padding:7px 10px;background:#fff0f0;color:var(--red);font-size:11px;font-weight:700}.page-section{margin:17px 0;scroll-margin-top:20px}.section-title{display:flex;justify-content:space-between;align-items:center;margin:34px 0 16px}.page-grid,.alert-grid,.report-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:17px}.alert-grid{grid-template-columns:repeat(3,minmax(0,1fr))}.report-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.report-wide{grid-column:1/-1}.data-list{display:grid;gap:0}.data-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line);min-width:0}.data-row>div{min-width:0}.data-row b,.data-row small{display:block}.data-row b{font-size:12px}.data-row small{color:var(--muted);font-size:10px;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.data-row strong{white-space:nowrap}.data-row code{font-size:10px;color:var(--blue);background:var(--blue-soft);padding:4px 6px;border-radius:6px}.loading-state,.load-error{padding:28px;text-align:center;color:var(--muted);font-size:12px}.load-error{display:grid;justify-items:center;gap:10px;color:var(--red)}.danger-text{color:var(--red)}.compact-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:16px}.compact-form input,.compact-form select{width:100%;min-width:0}.compact-form button,.compact-form .form-error{grid-column:1/-1}.job-card h2{margin-bottom:4px}.count-panel{margin-top:17px}.setting-actions{display:flex;gap:8px;margin-top:18px;flex-wrap:wrap}.snapshot-list{display:grid;gap:9px;margin-top:16px}.snapshot-list>div{display:grid;grid-template-columns:45px 1fr 150px;align-items:center;gap:10px;font-size:11px}.snapshot-list i{height:8px;background:linear-gradient(90deg,var(--blue),#94b5ff);border-radius:8px;min-width:3px}.snapshot-list b{font-weight:500;color:var(--muted)}
 @media(max-width:1050px){
