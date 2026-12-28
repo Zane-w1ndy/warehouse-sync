@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import date, timedelta
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -191,6 +192,22 @@ class InventoryAnalyticsTests(unittest.TestCase):
         self.assertEqual(self.store.analytics(7)["health_score"]["score"], 70)
         monthly = self.store.analytics(30)["health_score"]
         self.assertEqual((monthly["score"], monthly["risks"]), (100, []))
+
+    def test_report_tabs_keep_latest_response(self):
+        def snapshot(days):
+            return {"analytics": self.store.analytics(days), "reports": self.store.reports(days)}
+
+        samples = {"empty": snapshot(7)}
+        for age in (10, 50):
+            part = self.part(f"WINDOW-{age}", 10, 2)
+            self.store.add_movement(part, dict(kind="outbound", quantity=1))
+            with self.store.connect() as conn:
+                conn.execute("UPDATE movements SET created_at=? WHERE part_id=? AND kind='outbound'",
+                             ((date.today() - timedelta(days=age)).isoformat(), part))
+        samples.update({days: snapshot(days) for days in (7, 30, 90)})
+        result = subprocess.run(["node", str(Path(__file__).with_name("reports_preview.cjs"))],
+                                input=json.dumps(samples), encoding="utf-8", capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_health_insufficient_without_physical_stock(self):
         self.assertIsNone(self.store.analytics()["health_score"]["score"])

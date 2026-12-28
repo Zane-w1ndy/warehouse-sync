@@ -15,6 +15,9 @@ const state = {
   locations: [],
   alerts: null,
   reportDays: 7,
+  reportRequestId: 0,
+  overdueQuery: 'days=1',
+  overdueRequestId: 0,
 };
 const SYNC_INTERVAL_MS = 2000;
 const $ = (selector) => document.querySelector(selector);
@@ -122,7 +125,7 @@ async function loadDashboard() {
   renderParts();
   renderAudit((data.audit.items || []).slice(0, 5));
   updateWarehouses(summary.warehouses);
-  await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]);
+  await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays), loadOverdueLoans()]);
 }
 
 function renderLoadError(selector, message) {
@@ -230,28 +233,88 @@ function renderInventoryAnalytics({ abc, inventory_concentration: concentration,
     </article>`;
 }
 
-async function loadInventoryAnalytics(days) {
+function overdueQuery() {
+  const params = new URLSearchParams({ days: $('#overdue-days').value });
+  const date = $('#overdue-date').value;
+  if (date) params.set('as_of', date);
+  return params.toString();
+}
+
+function renderOverdueLoans({ as_of, days, items, by_borrower, totals, formula }) {
+  const groups = new Map(by_borrower.map(group => [group.borrower, []]));
+  for (const loan of items) groups.get(loan.borrower).push(loan);
+  const metric = (label, value) => `<div>${label}<strong>${number(value)}</strong></div>`;
+  const loanRow = (loan) => {
+    const slices = loan.items.map(item => [
+      item.location_code, item.batch && `批次 ${item.batch}`, item.serial_no && `序列号 ${item.serial_no}`,
+      item.expiry_date && `效期 ${item.expiry_date}`, `未还 ${number(item.remaining)} ${loan.unit}`,
+    ].filter(Boolean).join(' · ')).join('；');
+    return `<div class="data-row">
+      <div><b>${esc(loan.code)} · ${esc(loan.name)}</b>
+        <small>${esc(loan.ref_no)} · ${esc(loan.due_date)} 到期 · ${loan.status === 'partial' ? '部分归还' : '未归还'}</small>
+        <small>借出 ${number(loan.quantity)} · 已还 ${number(loan.returned_quantity)} · ${esc(slices || `${loan.location_code || '未分配库位'} · 旧单无明细`)}</small>
+      </div>
+      <div class="overdue-amount"><b>未还 ${number(loan.remaining)} ${esc(loan.unit)}</b>
+        <small>${loan.days_overdue ? `逾期 ${number(loan.days_overdue)} 天` : '当日到期'}</small></div>
+    </div>`;
+  };
+  const reminders = by_borrower.map((group, index) => `
+    <details${index === 0 ? ' open' : ''}>
+      <summary><b>${esc(group.borrower)}</b> · ${number(group.loan_count)} 单 · 未还 ${number(group.remaining)}
+        · ${group.max_days_overdue ? `最长逾期 ${number(group.max_days_overdue)} 天` : '当日到期'}</summary>
+      ${groups.get(group.borrower).map(loanRow).join('')}
+    </details>`).join('');
+  $('#overdue-content').innerHTML = `
+    <div class="overdue-metrics">
+      ${metric('待催还单数', totals.loan_count)}${metric('借用人数', totals.borrower_count)}
+      ${metric('未还数量', totals.remaining)}${metric('最长逾期（天）', totals.max_days_overdue)}
+    </div>
+    <h3>催还清单</h3>
+    <p class="muted">基准日 ${esc(as_of)} · 至少 ${number(days)} 天 · 按最早到期日排序</p>
+    ${reminders || '<div class="empty-state">当前条件下暂无待催还借出单</div>'}
+    <p class="muted overdue-formula">${esc(formula)}</p>`;
+}
+
+async function loadOverdueLoans() {
+  const requestId = ++state.overdueRequestId;
+  const download = $('#export-overdue');
+  download.disabled = true;
+  try {
+    const report = await api(`/api/loans/overdue?${state.overdueQuery}`);
+    if (requestId !== state.overdueRequestId) return;
+    renderOverdueLoans(report);
+    // 将“今天”固定成服务端返回的日期，避免跨日导出与看板条件不同。
+    download.dataset.query = new URLSearchParams({ days: report.days, as_of: report.as_of }).toString();
+    download.disabled = !report.items.length || overdueQuery() !== state.overdueQuery;
+  } catch (error) {
+    if (requestId === state.overdueRequestId) renderLoadError('#overdue-content', error.message);
+  }
+}
+
+async function loadInventoryAnalytics(days, requestId) {
   try {
     const analytics = await api(`/api/analytics?days=${days}`);
-    if (state.reportDays === days) renderInventoryAnalytics(analytics);
+    if (requestId === state.reportRequestId) renderInventoryAnalytics(analytics);
   } catch (error) {
-    if (state.reportDays === days) renderLoadError('#inventory-analytics', error.message);
+    if (requestId === state.reportRequestId) renderLoadError('#inventory-analytics', error.message);
   }
 }
 
 async function loadReports(days = 7) {
   state.reportDays = days;
-  await Promise.all([loadInventoryAnalytics(days), loadReportContent(days)]);
+  // 切回同一天数或连续刷新时，也只显示最后一轮请求的结果。
+  const requestId = ++state.reportRequestId;
+  await Promise.all([loadInventoryAnalytics(days, requestId), loadReportContent(days, requestId)]);
 }
 
-async function loadReportContent(days) {
+async function loadReportContent(days, requestId) {
   try {
     const report = await api(`/api/reports?days=${days}`);
-    if (state.reportDays !== days) return;
+    if (requestId !== state.reportRequestId) return;
     const top = report.outbound_top || [];
     $('#report-content').innerHTML = `<div class="report-grid"><article class="panel"><h2>出库 Top</h2><div class="data-list">${top.length ? top.map((item, index) => `<div class="data-row"><div><b>${index + 1}. ${esc(item.name)}</b><small>${esc(item.code)}</small></div><strong>${number(item.quantity)}</strong></div>`).join('') : '<div class="empty-state">窗口内暂无出库</div>'}</div></article><article class="panel"><h2>呆滞清单</h2><div class="data-list">${report.slow_moving?.length ? report.slow_moving.map((item) => `<div class="data-row"><div><b>${esc(item.name)}</b><small>${esc(item.code)} · 剩余库存最早入库 ${esc(item.earliest_inbound_at || '未知')}</small></div><strong>${number(item.stock)}</strong></div>`).join('') : '<div class="empty-state">暂无呆滞库存</div>'}</div></article><article class="panel report-wide"><h2>每日出入库快照</h2><div class="snapshot-list">${(report.daily || []).map((item) => `<div><span>${esc(item.date.slice(5))}</span><i style="width:${Math.min(100, item.inbound * 4)}%"></i><b>入 ${number(item.inbound)} · 出 ${number(item.outbound)}</b></div>`).join('')}</div></article></div>`;
   } catch (error) {
-    if (state.reportDays === days) renderLoadError('#report-content', error.message);
+    if (requestId === state.reportRequestId) renderLoadError('#report-content', error.message);
   }
 }
 
@@ -895,7 +958,8 @@ document.addEventListener('click', async (event) => {
     }
   }
   if (reverseCount && confirm('确定冲销这张盘点单吗？原盘点差异会生成反向流水。')) { try { await api(`/api/counts/${reverseCount.dataset.countReverse}/reverse`, { method: 'POST', body: '{}' }); showToast('盘点单已冲销'); await loadDashboard(); await loadCounts(); } catch (error) { showToast(error.message, true); } }
-  if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
+  if (retry?.dataset.retry === '#overdue-content') await loadOverdueLoans();
+  else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
 document.addEventListener('keydown', (event) => {
@@ -912,6 +976,15 @@ $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
 $('#alerts-refresh').addEventListener('click', loadAlerts);
+$('#overdue-filter').addEventListener('submit', (event) => {
+  event.preventDefault();
+  state.overdueQuery = overdueQuery();
+  loadOverdueLoans();
+});
+$('#overdue-filter').addEventListener('input', () => { $('#export-overdue').disabled = true; });
+$('#export-overdue').addEventListener('click', (event) => {
+  exportCsv(`/api/export/loans-overdue.csv?${event.currentTarget.dataset.query}`, 'loans-overdue.csv');
+});
 document.querySelectorAll('.report-days').forEach((button) => button.addEventListener('click', () => { document.querySelectorAll('.report-days').forEach((item) => item.className = item === button ? 'button button-primary report-days' : 'button button-ghost report-days'); loadReports(Number(button.dataset.days)); }));
 $('#settings-external').addEventListener('click', openExternal);
 $('#settings-about').addEventListener('click', openAbout);

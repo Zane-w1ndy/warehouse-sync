@@ -36,6 +36,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -44,7 +45,7 @@ import external_db
 from external_db import AppError, EXTERNAL_FIELDS, FIELD_LABELS
 
 
-APP_VERSION = "5.5.0"
+APP_VERSION = "5.6.0"
 SCHEMA_VERSION = 5
 SCHEMA_REVISION = "5.1"
 BASE_DIR = Path(__file__).resolve().parent
@@ -127,6 +128,11 @@ LABEL_PRESETS: dict[str, dict[str, Any]] = {
     "70x50": {"key": "70x50", "label": "70 × 50 mm", "width_mm": 70, "height_mm": 50, "qr_mm": 24, "bar_mm": 44},
 }
 REPLENISH_FORMULA = "建议采购量 = max(0, minimum_stock + ceil(近N天出库总量 / N × 覆盖天数) − 当前可用库存)"
+OVERDUE_PATHS = {"/api/loans/overdue", "/api/export/loans-overdue.csv"}
+OVERDUE_FORMULA = (
+    "逾期天数 = 基准日 − 预计归还日，达到最少天数才列入。0 天含当日到期。"
+    "仅统计当前未还量，按借出明细逐项减去已还量，每单只计一次。无明细的旧单按单据余额列示。"
+)
 ANALYTICS_BUCKETS = (("0-30", 0, 30), ("31-90", 31, 90), ("91-180", 91, 180), ("180+", 181, None))
 
 
@@ -3117,6 +3123,79 @@ class WarehouseStore:
         with self.connect() as connection:
             return self._loan_detail_conn(connection, loan_id)
 
+    @staticmethod
+    def _overdue_details_conn(connection: sqlite3.Connection, as_of: date, days: int) -> list[dict[str, Any]]:
+        # 单次查询让单头与实物切片处于同一快照。极大天数也不能让日期减法越界。
+        if days >= as_of.toordinal():
+            return []
+        cutoff = (as_of - timedelta(days=days)).isoformat()
+        rows = connection.execute("""
+            SELECT lo.id, lo.ref_no, lo.part_id, p.code, p.name, p.unit, lo.borrower,
+                   lo.loan_date, lo.due_date, lo.status, lo.quantity, lo.returned_quantity,
+                   lo.location_id, l.code AS location_code,
+                   i.id AS item_id, i.location_id AS item_location_id, il.code AS item_location_code,
+                   i.batch, i.serial_no, i.expiry_date, i.status AS item_status,
+                   i.quantity - i.returned_quantity AS item_remaining
+              FROM loans lo JOIN parts p ON p.id = lo.part_id
+              LEFT JOIN locations l ON l.id = lo.location_id
+              LEFT JOIN loan_items i ON i.loan_id = lo.id
+              LEFT JOIN locations il ON il.id = i.location_id
+             WHERE lo.status IN ('open', 'partial') AND lo.quantity > lo.returned_quantity
+               AND lo.due_date <> '' AND lo.due_date <= ?
+             ORDER BY lo.due_date, lo.id, i.id
+        """, (cutoff,))
+        details = []
+        for _, group in groupby(rows, key=lambda row: row["id"]):
+            slices = list(group)
+            row = slices[0]
+            loan = {key: row[key] for key in (
+                "id", "ref_no", "part_id", "code", "name", "unit", "borrower", "loan_date", "due_date",
+                "status", "quantity", "returned_quantity", "location_id", "location_code",
+            )}
+            loan["days_overdue"] = (as_of - date.fromisoformat(row["due_date"])).days
+            loan["overdue"] = loan["days_overdue"] > 0
+            loan["items"] = [{
+                "id": s["item_id"], "location_id": s["item_location_id"], "location_code": s["item_location_code"],
+                "batch": s["batch"], "serial_no": s["serial_no"], "expiry_date": s["expiry_date"],
+                "status": s["item_status"], "remaining": s["item_remaining"],
+            } for s in slices if s["item_id"] is not None and s["item_remaining"] > 0]
+            balance = row["quantity"] - row["returned_quantity"]
+            if row["item_id"] is None:
+                # 旧单没有切片时只报告单据余额，查询不能补写实物。
+                loan["remaining"] = balance
+            else:
+                loan["remaining"] = sum(s["remaining"] for s in loan["items"])
+                if loan["remaining"] != balance or any(s["item_remaining"] < 0 for s in slices):
+                    raise ConflictError(f"借出单 {row['ref_no']} 的明细与未还数量不一致，请核对")
+            details.append(loan)
+        return details
+
+    def overdue_loans(self, as_of: str | None = None, days: int = 1) -> dict[str, Any]:
+        if as_of is None:
+            as_of = self._today()
+        if not as_of or not self._valid_expiry(as_of):
+            raise AppError("as_of 必须是 YYYY-MM-DD 格式的日期")
+        days = as_int(days, "days")
+        with self.connect() as connection:
+            items = self._overdue_details_conn(connection, date.fromisoformat(as_of), days)
+
+        # 查询按到期日升序，首次遇到的单据就是该借用人最早到期的一单。
+        borrowers = {}
+        for loan in items:
+            group = borrowers.setdefault(loan["borrower"], {
+                "borrower": loan["borrower"], "loan_count": 0, "remaining": 0,
+                "earliest_due_date": loan["due_date"], "max_days_overdue": loan["days_overdue"],
+            })
+            group["loan_count"] += 1
+            group["remaining"] += loan["remaining"]
+        return {
+            "as_of": as_of, "days": days, "items": items, "by_borrower": list(borrowers.values()),
+            "totals": {"loan_count": len(items), "borrower_count": len(borrowers),
+                       "remaining": sum(item["remaining"] for item in items),
+                       "max_days_overdue": items[0]["days_overdue"] if items else 0},
+            "formula": OVERDUE_FORMULA,
+        }
+
     # ------------------------------------------------------------------
     # v5.1 补货建议 + 看板（周转率 / 库龄）
     # ------------------------------------------------------------------
@@ -4283,6 +4362,35 @@ class WarehouseStore:
 
     PARTS_CSV_HEADERS = ["编码", "名称", "规格", "仓库", "批次", "库存", "安全库存", "最低库存", "单位", "单价", "平均成本", "供应商", "库位", "备注", "累计入库", "累计出库", "累计损耗", "更新时间", "版本"]
 
+    @staticmethod
+    def _csv_safe_cell(value: Any) -> Any:
+        # CSV 引号只负责分隔字段。表格软件还可能跳过空白、控制字符和 BOM 识别公式。
+        if isinstance(value, str) and re.match(r"[\s\x00-\x1f\ufeff\u200b]*[=+\-@＝＋－＠\t\r\n]", value):
+            return "'" + value
+        return value
+
+    def export_overdue_loans_csv(self, as_of: str | None = None, days: int = 1) -> str:
+        report = self.overdue_loans(as_of, days)
+        output = io.StringIO()
+        writer = csv.writer(output, lineterminator="\r\n")
+        writer.writerow(["基准日", "借用人", "借出单号", "零部件编码", "零部件名称", "借出数量", "已还数量",
+                         "未还数量", "单位", "借出日", "预计归还日", "逾期天数", "状态", "借出库位", "未还明细"])
+        for loan in report["items"]:
+            # 一单一行，避免跨批次借出重复累计单据数量。
+            details = "；".join(" · ".join(filter(None, [
+                item["location_code"], f"批次 {item['batch']}" if item["batch"] else "",
+                f"序列号 {item['serial_no']}" if item["serial_no"] else "",
+                f"效期 {item['expiry_date']}" if item["expiry_date"] else "", f"未还 {item['remaining']}",
+            ])) for item in loan["items"])
+            writer.writerow(map(self._csv_safe_cell, [
+                report["as_of"], loan["borrower"], loan["ref_no"], loan["code"], loan["name"],
+                loan["quantity"], loan["returned_quantity"], loan["remaining"], loan["unit"],
+                loan["loan_date"], loan["due_date"], loan["days_overdue"],
+                "部分归还" if loan["status"] == "partial" else "未归还",
+                loan["location_code"], details or "旧单无明细",
+            ]))
+        return output.getvalue()
+
     def export_parts_csv(self) -> str:
         output = io.StringIO()
         writer = csv.writer(output, lineterminator="\r\n")
@@ -4739,7 +4847,8 @@ class WarehouseHandler(BaseHTTPRequestHandler):
 
     def route(self) -> tuple[str, list[str], dict[str, list[str]]]:
         parsed = urlparse(self.path)
-        return parsed.path, [part for part in parsed.path.strip("/").split("/") if part], parse_qs(parsed.query)
+        query = parse_qs(parsed.query, keep_blank_values=parsed.path in OVERDUE_PATHS)
+        return parsed.path, [part for part in parsed.path.strip("/").split("/") if part], query
 
     def handle_error(self, error: Exception) -> None:
         if isinstance(error, AppError):
@@ -4808,6 +4917,19 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                 status = (query.get("status") or [""])[0]
                 overdue_only = (query.get("overdue") or [""])[0].lower() in {"1", "true", "yes"}
                 self.send_json({"items": self.store.list_loans(status, overdue_only)})
+                return
+            if path in OVERDUE_PATHS:
+                if any(len(query.get(key, [])) > 1 for key in ("as_of", "days")):
+                    raise AppError("as_of 和 days 各只能指定一次")
+                as_of = query.get("as_of", [None])[0]
+                days = query.get("days", [1])[0]
+                if path.endswith(".csv"):
+                    text = self.store.export_overdue_loans_csv(as_of, days)
+                    self.send_bytes(text.encode("utf-8-sig"), "text/csv; charset=utf-8", extra_headers={
+                        "Content-Disposition": 'attachment; filename="loans-overdue.csv"',
+                    })
+                else:
+                    self.send_json(self.store.overdue_loans(as_of, days))
                 return
             if len(segments) == 3 and segments[0:2] == ["api", "loans"]:
                 self.send_json(self.store.get_loan(as_int(segments[2], "loan_id", 1)))
