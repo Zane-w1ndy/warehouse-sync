@@ -146,5 +146,118 @@ class FinalP1StockItemCostTests(unittest.TestCase):
         self.assertIsNotNone(self.rows_sql("SELECT unit_cost FROM stock_items WHERE part_id=?", (part["id"],))[0]["unit_cost"])
 
 
+    # 3. 混合场景：部分明细有明确成本、部分为 NULL → 残值法反推缺失行成本，调拨与重启幂等守恒
+    def test_mixed_known_and_null_cost_residual_backfill_and_transfer(self):
+        part = self.store.create_part({"code": "P1Mix", "name": "混合成本件", "stock": 20, "unit_price": 3, "avg_cost": 3})
+        pid = part["id"]
+        self.store.create_location({"code": "P1MixA", "name": "A库位"})
+        self.store.create_location({"code": "P1MixB", "name": "B库位"})
+        self.store.create_location({"code": "P1MixC", "name": "C库位"})
+        loc_a = self.rows_sql("SELECT id FROM locations WHERE code='P1MixA'")[0]["id"]
+        loc_b = self.rows_sql("SELECT id FROM locations WHERE code='P1MixB'")[0]["id"]
+        # 早期 v5.1 表已有 unit_cost 列，但历史数据仅部分行有值：A 10 件 NULL（真实单价 2），B 10 件 4
+        self.exec_sql("DELETE FROM stock_items WHERE part_id=?", (pid,))
+        self.exec_sql(
+            "INSERT INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost) VALUES(?,?,'A',?,'','available',10,datetime('now'),datetime('now'),NULL)",
+            (pid, loc_a, ''),
+        )
+        self.exec_sql(
+            "INSERT INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost) VALUES(?,?,'B',?,'','available',10,datetime('now'),datetime('now'),4)",
+            (pid, loc_b, ''),
+        )
+        self.exec_sql("UPDATE parts SET stock=20, avg_cost=3 WHERE id=?", (pid,))
+
+        upgraded = WarehouseStore(self.db_path, seed=False)
+        a_rows = self.rows_sql("SELECT unit_cost FROM stock_items WHERE part_id=? AND location_id=?", (pid, loc_a))
+        b_rows = self.rows_sql("SELECT unit_cost FROM stock_items WHERE part_id=? AND location_id=?", (pid, loc_b))
+        self.assertAlmostEqual(a_rows[0]["unit_cost"], 2.0, places=6)
+        self.assertAlmostEqual(b_rows[0]["unit_cost"], 4.0, places=6)
+        p_now = next(p for p in upgraded.list_parts() if p["id"] == pid)
+        self.assertAlmostEqual(float(self.total_item_value(pid)), 60.0, places=6)
+        self.assertAlmostEqual(float(self.total_item_value(pid)), p_now["avg_cost"] * p_now["stock"], places=6)
+
+        # 从 A 库位调拨 10 件到 C：结转单价约 2、金额约 20，而非均价 30 或 B 价 40
+        res = upgraded.transfer({"part_id": pid, "source_location": "P1MixA", "target_location": "P1MixC", "quantity": 10})
+        self.assertAlmostEqual(res["movement"]["unit_cost"], 2.0, places=6)
+        self.assertAlmostEqual(res["movement"]["quantity"] * res["movement"]["unit_cost"], 20.0, places=6)
+        transferred_value = sum(Decimal(str(s["quantity"])) * Decimal(str(s["unit_cost"])) for s in res["items"])
+        self.assertAlmostEqual(float(transferred_value), 20.0, places=6)
+        loc_c = self.rows_sql("SELECT id FROM locations WHERE code='P1MixC'")[0]["id"]
+        a_after_val = sum(
+            Decimal(str(r["quantity"])) * Decimal(str(r["unit_cost"]))
+            for r in self.rows_sql("SELECT quantity, unit_cost FROM stock_items WHERE part_id=? AND location_id=? AND quantity>0", (pid, loc_a))
+        )
+        c_val = sum(
+            Decimal(str(r["quantity"])) * Decimal(str(r["unit_cost"]))
+            for r in self.rows_sql("SELECT quantity, unit_cost FROM stock_items WHERE part_id=? AND location_id=? AND quantity>0", (pid, loc_c))
+        )
+        self.assertAlmostEqual(float(a_after_val + c_val), 20.0, places=6)  # 转出前后源+目标价值守恒
+        self.assertAlmostEqual(float(self.total_item_value(pid)), 60.0, places=6)
+        p_after = next(p for p in upgraded.list_parts() if p["id"] == pid)
+        self.assertAlmostEqual(p_after["avg_cost"], 3.0, places=6)
+        self.assertEqual(p_after["stock"], 20)
+
+        # 再次模拟重启：已回填成本不漂移、avg_cost 仍为 3、明细总价值仍为 60
+        snapshot_before = sorted((r["id"], r["quantity"], r["unit_cost"]) for r in self.rows_sql("SELECT id, quantity, unit_cost FROM stock_items WHERE part_id=?", (pid,)))
+        WarehouseStore(self.db_path, seed=False)
+        snapshot_after = sorted((r["id"], r["quantity"], r["unit_cost"]) for r in self.rows_sql("SELECT id, quantity, unit_cost FROM stock_items WHERE part_id=?", (pid,)))
+        self.assertEqual(snapshot_before, snapshot_after)
+        self.assertAlmostEqual(float(self.total_item_value(pid)), 60.0, places=6)
+        p_reboot = next(p for p in self.store.list_parts() if p["id"] == pid)
+        self.assertAlmostEqual(p_reboot["avg_cost"], 3.0, places=6)
+
+    # 4. 全 NULL 场景残值法仍反推回均价 3；remaining<0 异常数据不崩溃、不填负成本且记审计
+    def test_all_null_residual_and_negative_remaining_guard(self):
+        part_all = self.store.create_part({"code": "P1AllN", "name": "全空成本件", "stock": 20, "unit_price": 3, "avg_cost": 3})
+        part_neg = self.store.create_part({"code": "P1NegR", "name": "残值异常件", "stock": 20, "unit_price": 2, "avg_cost": 2})
+        for p in (part_all, part_neg):
+            self.store.create_location({"code": f"A{p['id']}", "name": "A"})
+            self.store.create_location({"code": f"B{p['id']}", "name": "B"})
+
+        loc_a1 = self.rows_sql("SELECT id FROM locations WHERE code=?", (f"A{part_all['id']}",))[0]["id"]
+        loc_b1 = self.rows_sql("SELECT id FROM locations WHERE code=?", (f"B{part_all['id']}",))[0]["id"]
+        loc_a2 = self.rows_sql("SELECT id FROM locations WHERE code=?", (f"A{part_neg['id']}",))[0]["id"]
+        loc_b2 = self.rows_sql("SELECT id FROM locations WHERE code=?", (f"B{part_neg['id']}",))[0]["id"]
+        for pid in (part_all["id"], part_neg["id"]):
+            self.exec_sql("DELETE FROM stock_items WHERE part_id=?", (pid,))
+        for loc_id in (loc_a1, loc_b1):
+            self.exec_sql(
+                "INSERT INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost) VALUES(?,?,'', '', '','available',10,datetime('now'),datetime('now'),NULL)",
+                (part_all["id"], loc_id),
+            )
+        self.exec_sql(
+            "INSERT INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost) VALUES(?,?,'', '', '','available',10,datetime('now'),datetime('now'),NULL)",
+            (part_neg["id"], loc_a2),
+        )
+        self.exec_sql(
+            "INSERT INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost) VALUES(?,?,'', '', '','available',10,datetime('now'),datetime('now'),10)",
+            (part_neg["id"], loc_b2),
+        )
+        self.exec_sql("UPDATE parts SET stock=20, avg_cost=3 WHERE id=?", (part_all["id"],))
+        self.exec_sql("UPDATE parts SET stock=20, avg_cost=2 WHERE id=?", (part_neg["id"],))
+
+        # 不崩溃完成启动与回填
+        WarehouseStore(self.db_path, seed=False)
+
+        rows_all = self.rows_sql("SELECT unit_cost FROM stock_items WHERE part_id=?", (part_all["id"],))
+        self.assertEqual(len(rows_all), 2)
+        for r in rows_all:
+            self.assertAlmostEqual(r["unit_cost"], 3.0, places=6)
+        self.assertAlmostEqual(float(self.total_item_value(part_all["id"])), 60.0, places=6)
+
+        rows_neg = self.rows_sql("SELECT unit_cost FROM stock_items WHERE part_id=?", (part_neg["id"],))
+        self.assertEqual(len(rows_neg), 2)
+        for r in rows_neg:
+            self.assertIsNotNone(r["unit_cost"])
+            self.assertGreaterEqual(r["unit_cost"], 0)
+        self.assertAlmostEqual(rows_neg[1]["unit_cost"], 10.0, places=6)
+        audit_rows = self.rows_sql(
+            "SELECT action, entity_id, payload FROM audit_logs WHERE action='backfill_cost' AND entity_id=?",
+            (part_neg["id"],),
+        )
+        self.assertEqual(len(audit_rows), 1)
+        self.assertIn("known_cost_exceeds_book_value", audit_rows[0]["payload"])
+
+
 if __name__ == "__main__":
     unittest.main()

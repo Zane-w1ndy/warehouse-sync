@@ -1155,15 +1155,68 @@ class WarehouseStore:
                 VALUES(?,?,?,?,?,'available',?,?,?,COALESCE((SELECT COALESCE(avg_cost, unit_price, 0) FROM parts WHERE id=?), 0))""",
                 (row[0], location_id, row[2] or '', '', '', row[1], now, now, row[0]))
 
-    @staticmethod
-    def _backfill_stock_item_costs(connection: sqlite3.Connection) -> None:
-        """迁移/启动兜底：所有 unit_cost 为 NULL 的旧明细回填零件有效均价（avg_cost，回退参考价/0），保证明细不再为 NULL。"""
-        connection.execute("""
-            UPDATE stock_items SET unit_cost=COALESCE((
-                SELECT COALESCE(p.avg_cost, p.unit_price, 0) FROM parts p WHERE p.id=stock_items.part_id
-            ), 0)
-            WHERE unit_cost IS NULL
-        """)
+    def _backfill_stock_item_costs(self, connection: sqlite3.Connection) -> None:
+        """迁移/启动兜底：按零件以残值法回填 quantity>0 且 unit_cost 为 NULL 的在库明细成本。
+
+        缺失行单价 = (零件账面总价值 avg_cost*stock - 已知明细总成本) / 缺失明细总数量，
+        使混合成本场景下明细总价值与零件账面总价值一致（全部缺失时自然还原为 avg_cost）。
+        已填为非 NULL 的行不再改动（幂等）；若残值为负（异常数据），回退非负均价并写审计日志，不填负成本。
+        """
+        part_ids = [
+            row[0] for row in connection.execute(
+                "SELECT DISTINCT part_id FROM stock_items WHERE unit_cost IS NULL AND quantity>0 ORDER BY part_id"
+            ).fetchall()
+        ]
+        for part_id in part_ids:
+            part = connection.execute(
+                "SELECT id, stock, avg_cost, unit_price FROM parts WHERE id=?", (part_id,)
+            ).fetchone()
+            avg_cost = part["avg_cost"] if part is not None and part["avg_cost"] is not None else (part["unit_price"] if part is not None else 0)
+            book_value = Decimal(str(avg_cost or 0)) * Decimal(str((part["stock"] if part is not None else 0) or 0))
+            known_value = Decimal("0")
+            known_qty = 0
+            missing_rows: list[tuple[int, int]] = []
+            for row in connection.execute(
+                "SELECT id, quantity, unit_cost FROM stock_items WHERE part_id=? AND quantity>0 ORDER BY id",
+                (part_id,),
+            ).fetchall():
+                qty = int(row["quantity"])
+                if row["unit_cost"] is None:
+                    missing_rows.append((int(row["id"]), qty))
+                else:
+                    known_value += Decimal(qty) * Decimal(str(row["unit_cost"]))
+                    known_qty += qty
+            missing_qty = sum(qty for _, qty in missing_rows)
+            if missing_qty <= 0:
+                continue
+            remaining = book_value - known_value
+            unit_costs: dict[int, Decimal] = {}
+            if remaining >= 0:
+                unit_cost = (remaining / Decimal(missing_qty)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+                for item_id, _ in missing_rows:
+                    unit_costs[item_id] = unit_cost
+                diff = remaining - unit_cost * missing_qty
+                if diff:
+                    max_id, max_qty = max(missing_rows, key=lambda item: item[1])
+                    unit_costs[max_id] = (unit_cost + diff / Decimal(max_qty)).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+            else:
+                total_qty = known_qty + missing_qty
+                fallback = max(Decimal("0"), (book_value / Decimal(total_qty)) if total_qty > 0 else Decimal("0"))
+                fallback_cost = float(fallback.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP))
+                for item_id, _ in missing_rows:
+                    unit_costs[item_id] = Decimal(str(fallback_cost))
+                version = self._next_version(connection)
+                self._audit(
+                    connection, "backfill_cost", "part", part_id,
+                    {"reason": "known_cost_exceeds_book_value", "book_value": float(book_value), "known_value": float(known_value),
+                     "missing_qty": missing_qty, "fallback_cost": fallback_cost},
+                    "system", version,
+                )
+            for item_id, unit_cost in unit_costs.items():
+                connection.execute(
+                    "UPDATE stock_items SET unit_cost=? WHERE id=? AND unit_cost IS NULL",
+                    (float(unit_cost), item_id),
+                )
 
     def _insert_sample(self, connection: sqlite3.Connection, sample: tuple) -> None:
         now = utc_now()
