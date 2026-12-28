@@ -1,6 +1,30 @@
-# 仓库同步系统 · Warehouse Sync v5.8.0（开发版）
+# 仓库同步系统 · Warehouse Sync v5.9.0（开发版）
 
 > 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗、调拨或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
+
+## v5.9.0 呆滞超储与库存流转趋势
+
+在「报表 → 呆滞与超储分析」输入滞留天数和合理覆盖天数，按分类筛选零件批次并下载 CSV。在「报表 → 库存流转趋势」选择 1 至 24 个月，查看自然月入库、出库、其他净变化、期末结余、月均库存与周转天数。首次打开自动查询，也可提交表单重新查询。参数输入变化立即作废在途结果和导出地址，迟到成功或错误响应均不能覆盖新结果，CSV 使用最近成功查询的参数并导出全部分类。
+
+### 呆滞与超储口径
+
+- GET /api/analytics/slow-moving?days=90&cover_days=30，两个参数都接受 1 至 3650 的整数，默认分别为 90 和 30。GET /api/export/slow-moving.csv 接受相同参数、复用同一查询，文件名为 slow-moving.csv。
+- 每行聚合一个零件和批次的当前全部状态实物，跨库位、序列号和效期合计，包含停用零件，数量为零的批次不列入。当前数量直接来自 stock_items，保持与 v5.8 全部状态实物口径一致。
+- 需求消耗沿用 replenishment 的 outbound 口径，仅计出库方向明细。损耗、借出和调拨不计需求消耗。窗口从今天往前 N−1 天至今天，两端包含。合理持有量共用 _cover_quantity，等于 ceil(窗口出库量 × cover_days / days)，不加最低库存。零消耗对应合理持有量 0，超储量取 max(0, 当前结余 − 合理持有量)，跨零时截为 0。
+- 最近出库日期作为滞留起点。无出库时采用最早入库或精确期初审计日期，缺少流水时回退到剩余入库层日期、零件创建日期。basis 分别为 last_outbound、earliest_inbound、initial_stock、receipt_layer、part_created，日期均缺失时为 unknown，滞留天数为 null。
+- 决策及理由为先按滞留天数是否达到 days 分类，达到时历史从未出库归 dead，历史曾有出库归 slow。最近出库已经满 N 天与近 N 天内仍有出库无法同时成立，因此以历史出库区分 dead / slow，另行输出窗口消耗量。未达到滞留阈值时，超储量大于 0 归 overstock，否则归 normal。边界为大于等于 days，历史曾有出库的判断不另设主观数量阈值。
+- 响应含 items、totals、as_of、start_date 和 formula。每行含 category、idle_days、last_outbound_date、quantity、reasonable_quantity、excess_quantity、outbound_qty、history_outbound_qty、basis 和 basis_date。空库返回 items=[]，四分类计数、数量与超储汇总均为 0。
+
+### 库存流转口径
+
+- GET /api/analytics/stock-flow?months=6，months 默认 6、范围 1 至 24，包含当前月并按自然月升序返回。GET /api/export/stock-flow.csv 接受同参数，文件名为 stock-flow.csv。
+- 入库数量包含 inbound、return 的入方向，出库数量包含 outbound、loss、loan 的出方向。transfer、adjustment、reversal、精确期初审计 initial_stock 和未知类型归「其他」，净变化全部按 movement_items 的 in / out 符号计入。内部调拨分别统计出入明细，其净变化为 0。状态转换不改变实物，数量流转不重复累计。
+- 旧汇总缺少明细时只推导已知类型方向，调拨按等量出入处理。未知类型有明细时计入其他数量、其他净变化及 unknown_kinds。未知类型没有方向时计入 other_quantity、unresolved_quantity，并令 history_complete=false，禁止猜测其符号。无效日期或未来流水也计入响应顶层 unresolved_quantity，避免静默漏算。
+- net_change = inbound_quantity − outbound_quantity + other_net_quantity。最后一行期末等于当前全部状态实物，从后往前逐月减去净变化得到期初与期末，历史缺口以 opening_residual 显式返回。缺失月份数量活动补 0、has_data=false，已知库存余额正常结转。
+- 月均采用 (期初 + 期末) / 2 的端点均值，沿用已有 analytics 的均值算法，单位为数量。周转天数为月均库存 × period_days / 出库数量，完整月份用自然月天数，当前月用已过天数。出库为 0、月均为 0、余额为负或历史缺失时周转天数为 null，历史缺失或负余额时月均也为 null。返回空值不伪造周转活动。
+- 无 schema 变更。新 GET 和 CSV 均公开只读，沿用现有读取权限、400 中文错误及 CSV 安全单元格函数。未知、空值和重复查询参数返回 400，CSV 为 UTF-8 BOM，列首为月份或编码等身份字段。
+
+本版新增 39 条回归，使用临时 SQLite 和既有 HTTP 夹具，旧测试文件保持原样。全量实测 Ran 295 tests in 14.572s、OK，rc=0，无失败、错误或跳过。测试名称清单记录在 HANDOFF 顶部。本机 HTTP 使用进程内字节流，真实 TCP 与浏览器布局未验证。
 
 ## v5.8.0 库位容量、利用率与批次追溯
 

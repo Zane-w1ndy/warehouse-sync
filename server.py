@@ -45,7 +45,7 @@ import external_db
 from external_db import AppError, EXTERNAL_FIELDS, FIELD_LABELS
 
 
-APP_VERSION = "5.8.0"
+APP_VERSION = "5.9.0"
 SCHEMA_VERSION = 5
 SCHEMA_REVISION = "5.1"
 BASE_DIR = Path(__file__).resolve().parent
@@ -137,6 +137,8 @@ ANALYTICS_BUCKETS = (("0-30", 0, 30), ("31-90", 31, 90), ("91-180", 91, 180), ("
 EXPIRY_PATHS = {"/api/expiry/alerts", "/api/export/expiry-alerts.csv"}
 MAX_FEFO_QUANTITY = 2**53 - 1
 UTILIZATION_PATHS = {"/api/analytics/location-utilization", "/api/export/location-utilization.csv"}
+STOCK_ANALYSIS_PATHS = {"/api/analytics/slow-moving", "/api/export/slow-moving.csv",
+                        "/api/analytics/stock-flow", "/api/export/stock-flow.csv"}
 EXPIRY_BUCKETS = ("expired", "d0_30", "d31_60", "d61_90", "ok")
 EXPIRY_FORMULA = (
     "剩余天数 = 效期 − 基准日。只统计当前可用状态且效期有效的库存明细。"
@@ -3509,12 +3511,16 @@ class WarehouseStore:
         ).fetchall()
 
     @staticmethod
+    def _cover_quantity(outbound: int, days: int, cover_days: int) -> int:
+        return (outbound * cover_days + days - 1) // days if outbound else 0
+
+    @staticmethod
     def _replenishment_items(parts: list[sqlite3.Row], days: int, cover_days: int) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         for part in parts:
             outbound_qty = int(part["outbound_qty"])
             # 补货覆盖量 = ceil(近 N 天出库总量 / N × 覆盖天数)，用整数运算避免浮点误差
-            cover_qty = (outbound_qty * cover_days + days - 1) // days if outbound_qty else 0
+            cover_qty = WarehouseStore._cover_quantity(outbound_qty, days, cover_days)
             target_stock = int(part["min_stock"]) + cover_qty
             suggested = target_stock - int(part["stock"])
             if suggested <= 0:
@@ -3705,6 +3711,185 @@ class WarehouseStore:
             "score": int(100 - total_deduction + Fraction(1, 2)), "status": "已评分",
             "formula": formula, "factors": factors, "risks": risks,
         }
+
+    @staticmethod
+    def _analysis_date(value: Any) -> date | None:
+        try:
+            return date.fromisoformat(str(value or "")[:10])
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _analysis_limit(value: Any, field: str, maximum: int) -> int:
+        value = as_int(value, field, 1)
+        if value > maximum:
+            raise AppError(f"{field}不能超过 {maximum}")
+        return value
+
+    @classmethod
+    def _stock_events_conn(cls, connection: sqlite3.Connection) -> list[dict[str, Any]]:
+        """复用流水明细方向，旧汇总只推导能够确定的方向。查询不迁移或刷新库存。"""
+        details = defaultdict(list)
+        for item in connection.execute("SELECT * FROM movement_items ORDER BY movement_id,id"):
+            details[item["movement_id"]].append(dict(item))
+        events = []
+        for row in connection.execute("SELECT * FROM movements ORDER BY created_at,id"):
+            movement = dict(row)
+            slices = details[movement["id"]]
+            if not slices:
+                direction = {"inbound": "in", "return": "in", "outbound": "out", "loss": "out", "loan": "out"}.get(movement["kind"])
+                slices = [dict(movement, direction=direction)]
+                if movement["kind"] == "transfer":
+                    slices = [dict(movement, direction="out"), dict(movement, direction="in")]
+            for item in slices:
+                sign = {"in": 1, "out": -1}.get(item["direction"])
+                events.append({"part_id": movement["part_id"], "batch": item["batch"], "kind": movement["kind"],
+                    "date": cls._analysis_date(movement["created_at"]), "quantity": item["quantity"],
+                    "direction": item["direction"], "delta": sign * item["quantity"] if sign is not None else None})
+        for row in connection.execute("SELECT created_at,payload FROM audit_logs WHERE action='create' AND entity_type='part'"):
+            for item in json.loads(row["payload"]).get("items", []):
+                events.append({"part_id": item["part_id"], "batch": item["batch"], "kind": "initial_stock",
+                    "date": cls._analysis_date(row["created_at"]), "quantity": item["quantity"],
+                    "direction": "in", "delta": item["quantity"]})
+        return events
+
+    def slow_moving(self, days: int = 90, cover_days: int = 30) -> dict[str, Any]:
+        days = self._analysis_limit(days, "days", 3650)
+        cover_days = self._analysis_limit(cover_days, "cover_days", 3650)
+        today = date.fromisoformat(self._today())
+        start = today - timedelta(days=days - 1)
+        with self.connect() as connection:
+            connection.execute("BEGIN")
+            groups = {}
+            for row in connection.execute("""SELECT s.*,p.code,p.name,p.unit,p.created_at AS part_created
+                    FROM stock_items s JOIN parts p ON p.id=s.part_id WHERE s.quantity>0 ORDER BY p.id,s.batch,s.id"""):
+                key = (row["part_id"], row["batch"])
+                if key not in groups:
+                    groups[key] = {"part_id": key[0], "code": row["code"], "name": row["name"], "unit": row["unit"],
+                        "batch": key[1], "quantity": 0, "outbound_qty": 0, "history_outbound_qty": 0,
+                        "last_outbound_date": None, "origins": [], "part_created": self._analysis_date(row["part_created"])}
+                item = groups[key]
+                item["quantity"] += row["quantity"]
+                for stamp, _ in self._receipt_layers(row):
+                    received = self._analysis_date(stamp)
+                    if received and received <= today:
+                        item["origins"].append((received, "receipt_layer"))
+            for event in self._stock_events_conn(connection):
+                item = groups.get((event["part_id"], event["batch"]))
+                stamp = event["date"]
+                if item is None or stamp is None or stamp > today:
+                    continue
+                if event["kind"] == "outbound" and event["direction"] == "out":
+                    item["history_outbound_qty"] += event["quantity"]
+                    item["last_outbound_date"] = max(item["last_outbound_date"] or stamp, stamp)
+                    if stamp >= start:
+                        item["outbound_qty"] += event["quantity"]
+                elif event["kind"] in ("inbound", "initial_stock") and event["direction"] == "in":
+                    item["origins"].append((stamp, "earliest_inbound" if event["kind"] == "inbound" else "initial_stock"))
+            items = []
+            for item in groups.values():
+                last = item["last_outbound_date"]
+                origins = item.pop("origins")
+                created = item.pop("part_created")
+                if last:
+                    anchor, basis = last, "last_outbound"
+                elif origins:
+                    anchor, basis = min(origins)
+                elif created and created <= today:
+                    anchor, basis = created, "part_created"
+                else:
+                    anchor, basis = None, "unknown"
+                idle = (today - anchor).days if anchor else None
+                reasonable = self._cover_quantity(item["outbound_qty"], days, cover_days)
+                excess = max(0, item["quantity"] - reasonable)
+                if idle is not None and idle >= days:
+                    category = "slow" if item["history_outbound_qty"] else "dead"
+                else:
+                    category = "overstock" if excess else "normal"
+                item.update(last_outbound_date=last.isoformat() if last else None, basis=basis,
+                    basis_date=anchor.isoformat() if anchor else None, idle_days=idle, category=category,
+                    reasonable_quantity=reasonable, excess_quantity=excess)
+                items.append(item)
+            totals = {key: sum(item["category"] == key for item in items) for key in ("dead", "slow", "overstock", "normal")}
+            totals.update(count=len(items), quantity=sum(i["quantity"] for i in items), excess_quantity=sum(i["excess_quantity"] for i in items))
+            return {"as_of": today.isoformat(), "start_date": start.isoformat(), "days": days, "cover_days": cover_days,
+                "formula": "合理持有量=ceil(近N天outbound数量/N×覆盖天数)，零消耗持有量为0；分类优先滞留阈值，dead为历史无出库，slow为历史曾出库。",
+                "items": items, "totals": totals}
+
+    def stock_flow(self, months: int = 6) -> dict[str, Any]:
+        months = self._analysis_limit(months, "months", 24)
+        today = date.fromisoformat(self._today())
+        last_month = today.year * 12 + today.month - 1
+        with self.connect() as connection:
+            connection.execute("BEGIN")
+            current = connection.execute("SELECT COALESCE(SUM(quantity),0) FROM stock_items WHERE quantity>0").fetchone()[0]
+            events = self._stock_events_conn(connection)
+            dated = [e for e in events if e["date"] is not None and e["date"] <= today]
+            unresolved = sum(e["quantity"] for e in events if e["date"] is None or e["delta"] is None or e["date"] > today)
+            residual = current - sum(e["delta"] or 0 for e in dated)
+            complete = not unresolved and residual == 0
+            rows = {}
+            for index in range(last_month - months + 1, last_month + 1):
+                year, month = divmod(index, 12)
+                key = f"{year:04d}-{month + 1:02d}"
+                next_year, next_month = divmod(index + 1, 12)
+                end = min(today, date(next_year, next_month + 1, 1) - timedelta(days=1))
+                rows[key] = {"month": key, "inbound_quantity": 0, "outbound_quantity": 0,
+                    "other_quantity": 0, "other_net_quantity": 0, "unresolved_quantity": 0,
+                    "net_change": 0, "has_data": False, "period_days": (end - date(year, month + 1, 1)).days + 1,
+                    "unknown_kinds": set()}
+            for event in dated:
+                row = rows.get(event["date"].strftime("%Y-%m"))
+                if row is None:
+                    continue
+                row["has_data"] = True
+                delta = event["delta"]
+                kind = event["kind"]
+                if kind in ("inbound", "return") and delta is not None and delta > 0:
+                    row["inbound_quantity"] += event["quantity"]
+                elif kind in ("outbound", "loss", "loan") and delta is not None and delta < 0:
+                    row["outbound_quantity"] += event["quantity"]
+                else:
+                    row["other_quantity"] += event["quantity"]
+                    row["other_net_quantity"] += delta or 0
+                    if delta is None:
+                        row["unresolved_quantity"] += event["quantity"]
+                    if kind not in MOVEMENT_KINDS and kind != "initial_stock":
+                        row["unknown_kinds"].add(kind)
+                row["net_change"] += delta or 0
+            balance = current
+            for row in reversed(list(rows.values())):
+                row["closing_quantity"] = balance
+                balance -= row["net_change"]
+                row["opening_quantity"] = balance
+                valid = complete and balance >= 0 and row["closing_quantity"] >= 0
+                average = (balance + row["closing_quantity"]) / 2 if valid else None
+                row["average_inventory"] = average
+                row["turnover_days"] = round(average * row["period_days"] / row["outbound_quantity"], 4) if average is not None and average > 0 and row["outbound_quantity"] else None
+                row["unknown_kinds"] = sorted(row["unknown_kinds"])
+            return {"as_of": today.isoformat(), "months": months, "current_quantity": current,
+                "history_complete": complete, "unresolved_quantity": unresolved, "opening_residual": residual,
+                "formula": "期末从当前全部状态实物按月净变化反推；净变化=入库-出库+其他净变化；月均=(期初+期末)/2；周转天数=月均/出库×当月已过天数，缺失历史或零分母为null。",
+                "items": list(rows.values())}
+
+    def export_slow_moving_csv(self, days: int = 90, cover_days: int = 30) -> str:
+        report = self.slow_moving(days, cover_days)
+        output = io.StringIO()
+        writer = csv.writer(output, lineterminator="\r\n")
+        writer.writerow(["编码", "名称", "批次", "分类", "滞留天数", "最近出库日期", "当前结余", "合理持有量", "超储量", "推导来源"])
+        for item in report["items"]:
+            writer.writerow(map(self._csv_safe_cell, [item[k] for k in ("code", "name", "batch", "category", "idle_days", "last_outbound_date", "quantity", "reasonable_quantity", "excess_quantity", "basis")]))
+        return output.getvalue()
+
+    def export_stock_flow_csv(self, months: int = 6) -> str:
+        report = self.stock_flow(months)
+        output = io.StringIO()
+        writer = csv.writer(output, lineterminator="\r\n")
+        writer.writerow(["月份", "入库数量", "出库数量", "其他数量", "其他净变化", "净变动", "期初结余", "期末结余", "月均库存", "周转天数", "有活动", "未知类型", "未解析数量"])
+        for item in report["items"]:
+            values = [item[k] for k in ("month", "inbound_quantity", "outbound_quantity", "other_quantity", "other_net_quantity", "net_change", "opening_quantity", "closing_quantity", "average_inventory", "turnover_days", "has_data")]
+            writer.writerow(map(self._csv_safe_cell, values + [",".join(item["unknown_kinds"]), item["unresolved_quantity"]]))
+        return output.getvalue()
 
     def analytics(self, days: int = 30) -> dict[str, Any]:
         """按同一库存快照统计周转、库龄、ABC 分类、集中度和健康评分。"""
@@ -5161,6 +5346,7 @@ class WarehouseHandler(BaseHTTPRequestHandler):
     def route(self) -> tuple[str, list[str], dict[str, list[str]]]:
         parsed = urlparse(self.path)
         keep_blanks = (parsed.path in OVERDUE_PATHS or parsed.path in EXPIRY_PATHS or parsed.path in UTILIZATION_PATHS
+                       or parsed.path in STOCK_ANALYSIS_PATHS
                        or parsed.path.rstrip("/").endswith(("/fefo", "/trace")))
         query = parse_qs(parsed.query, keep_blank_values=keep_blanks)
         return parsed.path, [part for part in parsed.path.strip("/").split("/") if part], query
@@ -5205,6 +5391,25 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                     (query.get("warehouse") or [""])[0],
                     (query.get("status") or [""])[0],
                 ), "version": self.store.current_version()})
+                return
+            analysis_routes = {
+                "/api/analytics/slow-moving": (self.store.slow_moving, {"days": 90, "cover_days": 30}),
+                "/api/export/slow-moving.csv": (self.store.export_slow_moving_csv, {"days": 90, "cover_days": 30}),
+                "/api/analytics/stock-flow": (self.store.stock_flow, {"months": 6}),
+                "/api/export/stock-flow.csv": (self.store.export_stock_flow_csv, {"months": 6}),
+            }
+            if path in analysis_routes:
+                report, defaults = analysis_routes[path]
+                if set(query) - set(defaults) or any(len(values) != 1 for values in query.values()):
+                    raise AppError("分析参数不合法或重复")
+                values = {key: query.get(key, [default])[0] for key, default in defaults.items()}
+                result = report(**values)
+                if path.endswith(".csv"):
+                    filename = path.rsplit("/", 1)[1]
+                    self.send_bytes(result.encode("utf-8-sig"), "text/csv; charset=utf-8", extra_headers={
+                        "Content-Disposition": f'attachment; filename="{filename}"'})
+                else:
+                    self.send_json(result)
                 return
             if path in UTILIZATION_PATHS:
                 if query:

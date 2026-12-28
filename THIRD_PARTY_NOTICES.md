@@ -18,3 +18,9 @@
 - InvenTree（MIT License）仅借鉴库位、批次与序列号追溯的概念，未复制代码。
 - GreaterWMS（Apache License 2.0）仅借鉴库位容量与利用率管理的概念，未复制代码。
 - 本版本沿用 Python 标准库、SQLite 与原有前端结构，没有新增第三方运行时依赖。
+
+## v5.9.0 设计参考
+
+- InvenTree（MIT License）仅借鉴呆滞库存与库存流转分析的概念，未复制代码。
+- GreaterWMS（Apache License 2.0）仅借鉴超储与周转看板的概念，未复制代码。
+- 本版本沿用原有依赖，没有新增第三方运行时依赖。

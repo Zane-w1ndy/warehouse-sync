@@ -187,3 +187,6 @@
   .ext-grid{grid-template-columns:1fr}
   .ext-mapping{grid-template-columns:1fr 1fr}
 }
+.analysis-panel { margin-bottom: 20px; }
+.analysis-panel .report-filter { flex-wrap: wrap; margin-bottom: 14px; }
+.analysis-panel small { display: block; overflow-wrap: anywhere; }

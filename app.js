@@ -19,6 +19,11 @@ const state = {
   dashboardRequestId: 0,
   utilizationRequestId: 0,
   traceRequestId: 0,
+  slowMovingRequestId: 0,
+  stockFlowRequestId: 0,
+  slowMovingReport: null,
+  slowMovingQuery: null,
+  stockFlowQuery: null,
   fefoRequestId: 0,
 };
 const SYNC_INTERVAL_MS = 2000;
@@ -402,6 +407,80 @@ async function loadTrace() {
       : '<div class="empty-state">暂无追溯记录</div>');
   } catch (error) {
     if (requestId === state.traceRequestId) renderLoadError('#trace-content', error.message);
+  }
+}
+
+function clearAnalysis(kind) {
+  const slow = kind === 'slow';
+  ++state[slow ? 'slowMovingRequestId' : 'stockFlowRequestId'];
+  state[slow ? 'slowMovingQuery' : 'stockFlowQuery'] = null;
+  if (slow) state.slowMovingReport = null;
+  $(slow ? '#export-slow' : '#export-flow').disabled = true;
+  $(slow ? '#slow-content' : '#flow-content').innerHTML = '<div class="empty-state">参数已更改，请重新查询</div>';
+}
+
+function renderSlowMoving() {
+  const report = state.slowMovingReport;
+  if (!report) return;
+  const labels = {dead: '呆滞', slow: '缓慢', overstock: '超储', normal: '正常'};
+  const category = $('#slow-category').value;
+  const rows = report.items.filter(item => !category || item.category === category).map(item =>
+    '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + esc(item.batch || '—') +
+    '</td><td>' + esc(labels[item.category] || item.category) + '</td><td>' + (item.idle_days === null ? '未知' : number(item.idle_days)) +
+    '</td><td>' + esc(item.last_outbound_date || '—') + '<small>' + esc(item.basis) + '</small></td><td>' + number(item.quantity) +
+    '</td><td>' + number(item.reasonable_quantity) + '</td><td>' + number(item.excess_quantity) + '</td></tr>');
+  $('#slow-content').innerHTML = '<p class="muted">截至 ' + esc(report.as_of) + ' · 批次 ' + number(report.totals.count) +
+    ' · 超储量 ' + number(report.totals.excess_quantity) + '</p>' + (rows.length ?
+    batchTable('呆滞与超储分析', ['零部件', '批次', '分类', '滞留天数', '最近出库 / 来源', '当前结余', '合理持有量', '超储量'], rows) :
+    '<div class="empty-state">暂无符合条件的库存</div>');
+}
+
+async function loadSlowMoving() {
+  const requestId = ++state.slowMovingRequestId;
+  $('#export-slow').disabled = true;
+  state.slowMovingQuery = null;
+  state.slowMovingReport = null;
+  try {
+    const days = $('#slow-days').value.trim(), cover_days = $('#slow-cover-days').value.trim();
+    if (![days, cover_days].every(value => /^[1-9][0-9]*$/.test(value) && Number(value) <= 3650)) throw new Error('天数必须为 1 至 3650 的整数');
+    const query = new URLSearchParams({days, cover_days}).toString();
+    $('#slow-content').innerHTML = '<div class="loading-state">正在分析呆滞与超储…</div>';
+    const report = await api('/api/analytics/slow-moving?' + query);
+    if (requestId !== state.slowMovingRequestId) return;
+    state.slowMovingReport = report;
+    state.slowMovingQuery = query;
+    renderSlowMoving();
+    $('#export-slow').disabled = !report.items.length;
+  } catch (error) {
+    if (requestId === state.slowMovingRequestId) renderLoadError('#slow-content', error.message);
+  }
+}
+
+async function loadStockFlow() {
+  const requestId = ++state.stockFlowRequestId;
+  $('#export-flow').disabled = true;
+  state.stockFlowQuery = null;
+  try {
+    const months = $('#flow-months').value.trim();
+    if (!/^[1-9][0-9]*$/.test(months) || Number(months) > 24) throw new Error('月份必须为 1 至 24 的整数');
+    const query = new URLSearchParams({months}).toString();
+    $('#flow-content').innerHTML = '<div class="loading-state">正在分析流转趋势…</div>';
+    const report = await api('/api/analytics/stock-flow?' + query);
+    if (requestId !== state.stockFlowRequestId) return;
+    const rows = report.items.map(item => '<tr><td>' + esc(item.month) + '<small>' + (item.has_data ? '有活动' : '无活动') +
+      '</small></td><td>' + number(item.inbound_quantity) + '</td><td>' + number(item.outbound_quantity) + '</td><td>' +
+      number(item.other_net_quantity) + '<small>' + esc((item.unknown_kinds || []).join('、')) + '</small></td><td>' +
+      number(item.net_change) + '</td><td>' + number(item.closing_quantity) + '</td><td>' +
+      (item.average_inventory === null ? '数据不足' : number(item.average_inventory)) + '</td><td>' +
+      (item.turnover_days === null ? '—' : number(item.turnover_days)) + '</td></tr>');
+    $('#flow-content').innerHTML = '<p class="muted">截至 ' + esc(report.as_of) + ' · 当前全部状态在库 ' + number(report.current_quantity) + '</p>' +
+      (!report.history_complete ? '<p class="capacity-risk">历史不完整，月均库存和周转天数不作估算。未解析数量 ' + number(report.unresolved_quantity) + '</p>' : '') +
+      (rows.length ? batchTable('库存流转趋势', ['自然月', '入库', '出库', '其他净变化', '净变动', '期末结余', '月均库存', '周转天数'], rows) :
+      '<div class="empty-state">暂无流转数据</div>');
+    state.stockFlowQuery = query;
+    $('#export-flow').disabled = !rows.length;
+  } catch (error) {
+    if (requestId === state.stockFlowRequestId) renderLoadError('#flow-content', error.message);
   }
 }
 
@@ -1133,6 +1212,8 @@ document.addEventListener('click', async (event) => {
   else if (retry?.dataset.retry === '#fefo-content') await loadFefo();
   else if (retry?.dataset.retry === '#utilization-content') await loadLocationUtilization();
   else if (retry?.dataset.retry === '#trace-content') await loadTrace();
+  else if (retry?.dataset.retry === '#slow-content') await loadSlowMoving();
+  else if (retry?.dataset.retry === '#flow-content') await loadStockFlow();
   else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
@@ -1150,6 +1231,14 @@ $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
 $('#utilization-refresh').addEventListener('click', loadLocationUtilization);
+$('#slow-form').addEventListener('submit', event => { event.preventDefault(); return loadSlowMoving(); });
+$('#flow-form').addEventListener('submit', event => { event.preventDefault(); return loadStockFlow(); });
+$('#slow-days').addEventListener('input', () => clearAnalysis('slow'));
+$('#slow-cover-days').addEventListener('input', () => clearAnalysis('slow'));
+$('#flow-months').addEventListener('input', () => clearAnalysis('flow'));
+$('#slow-category').addEventListener('change', renderSlowMoving);
+$('#export-slow').addEventListener('click', () => { if (state.slowMovingQuery) return exportCsv('/api/export/slow-moving.csv?' + state.slowMovingQuery, 'slow-moving.csv'); });
+$('#export-flow').addEventListener('click', () => { if (state.stockFlowQuery) return exportCsv('/api/export/stock-flow.csv?' + state.stockFlowQuery, 'stock-flow.csv'); });
 $('#export-utilization').addEventListener('click', () => exportCsv('/api/export/location-utilization.csv', 'location-utilization.csv'));
 $('#trace-form').addEventListener('input', clearTrace);
 $('#trace-form').addEventListener('submit', event => { event.preventDefault(); return loadTrace(); });
@@ -1311,5 +1400,6 @@ document.addEventListener('click', (event) => {
     showToast(error.message, true);
   }
   setInterval(pollForChanges, SYNC_INTERVAL_MS);
+  await Promise.all([loadSlowMoving(), loadStockFlow()]);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollForChanges(); });
 })();

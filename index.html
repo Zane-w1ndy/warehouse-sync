@@ -128,6 +128,21 @@
       </section>
 
       <section class="page-section" id="reports">
+        <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>呆滞与超储分析</h2><p>按零件和批次合并全部状态实物。合理持有量沿用出库覆盖量算法，零消耗为 0。</p></div></div>
+          <form id="slow-form" class="report-filter">
+            <label>滞留 / 消耗窗口天数<input id="slow-days" type="number" min="1" max="3650" step="1" value="90" required></label>
+            <label>合理覆盖天数<input id="slow-cover-days" type="number" min="1" max="3650" step="1" value="30" required></label>
+            <label>分类<select id="slow-category"><option value="">全部</option><option value="dead">呆滞</option><option value="slow">缓慢</option><option value="overstock">超储</option><option value="normal">正常</option></select></label>
+            <button type="submit" class="button button-primary">查询分析</button><button type="button" id="export-slow" class="button button-ghost" disabled>导出呆滞超储 CSV</button>
+          </form><div id="slow-content" aria-live="polite"><div class="empty-state">查询后显示呆滞与超储</div></div>
+        </article>
+        <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>库存流转趋势</h2><p>按自然月展示全部状态实物数量。内部调拨净变化为 0，盘点等列入其他；月均采用期初与期末均值。</p></div></div>
+          <form id="flow-form" class="report-filter"><label>月份数<input id="flow-months" type="number" min="1" max="24" step="1" value="6" required></label>
+            <button type="submit" class="button button-primary">查询趋势</button><button type="button" id="export-flow" class="button button-ghost" disabled>导出流转 CSV</button>
+          </form><div id="flow-content" aria-live="polite"><div class="empty-state">查询后显示流转趋势</div></div>
+        </article>
         <article class="panel capacity-panel">
           <div class="panel-heading"><div><h2>批次 / 序列号追溯</h2><p>按时间查看入库、调拨、出库、盘点、借还和状态转换。查询不改变库存。</p></div></div>
           <form id="trace-form" class="report-filter">
@@ -185,7 +200,7 @@
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v5.8.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v5.9.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 
