@@ -124,7 +124,7 @@ python -X utf8 -m py_compile .\server.py .\external_db.py .\tests\test_app.py .\
 python -X utf8 -m unittest discover -s tests
 ```
 
-当前工作区实测：`Ran 67 tests` → `OK`（含全部 HTTP 测试，本机 loopback 可正常绑定 `127.0.0.1` 随机端口，无 skip）。
+当前工作区实测：`Ran 73 tests` → `OK`（含全部 HTTP 测试与二次复审回归 `tests/test_v5_r3_fixes.py`，本机 loopback 可正常绑定 `127.0.0.1` 随机端口，无 skip）。
 
 主要 API：
 

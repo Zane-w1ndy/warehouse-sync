@@ -61,6 +61,9 @@ class PlusStoreTests(unittest.TestCase):
         self.assertEqual((t2_rows[0]["batch"], t2_rows[0]["serial_no"], t2_rows[0]["expiry_date"]), ("B2", "SN2", future2))
         self.assertEqual(t2_rows[0]["quantity"], 2)
         self.assertEqual(t2_rows[0]["status"], "available")
+        self.assertEqual(t2_rows[0]["unit_cost"], 8.0)  # 调拨保留原明细成本
+        self.assertEqual(res["movement"]["unit_cost"], 8.0)
+        self.assertEqual(res["items"][0]["unit_cost"], 8.0)
 
         # 调拨隔离库存保留 quarantine 状态，不能变成可用
         q_res = self.store.transfer({"part_id": part["id"], "source_location": "DEFAULT", "target_location": "T2", "quantity": 3, "batch": "BQ", "status": "quarantine"})
