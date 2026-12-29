@@ -204,6 +204,10 @@
 .planning-panel .badge.low { color: #a62d3c; }
 .planning-panel .badge.ok { color: #187348; }
 .planning-panel .badge.orange { color: #904b00; }
+#stockout-content .batch-scroll td, #scorecard-content .batch-scroll td { font-variant-numeric: tabular-nums; }
+#stockout-content tr.reorder-warning { background: rgba(225, 148, 33, .09); }
+#scorecard-content .badge.low { background: #fff0ef; font-weight: 700; }
+#stockout-content .batch-scroll td:first-child, #scorecard-content .batch-scroll td:first-child { min-width: 112px; }
 .planning-panel details { margin: 12px 0; }
 .planning-panel summary { cursor: pointer; color: var(--blue); margin-bottom: 8px; }
 .planning-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px,1fr)); gap: 10px; margin: 12px 0; }

@@ -1,5 +1,13 @@
 # 版本记录
 
+## v5.14.0（2026-12-29 工作区）
+
+- 新增 `GET /api/analytics/stockout-risk` 与 `GET /api/export/stockout-risk.csv`：复用需求预测的 SES 口径，默认 days=90、alpha=0.30、min_history=7、lead_days=7、review_days=14、safety_days=3，可选 location_id。安全库存/再订货点/目标库存/建议订货量全部按百分之一件日预测整数向上取整，`days_covered=floor(stock/f)`；状态顺序 out_of_stock→critical→warning→ok→insufficient_history，无出库列入 excluded。
+- 新增 `GET /api/analytics/supplier-scorecard` 与 `GET /api/export/supplier-scorecard.csv`：默认 days=90、min_sku=1、top_n 可选。按供应商聚合 SKU 数、结余、库存金额分、缺成本 SKU、出库量、无出库 SKU、缺货 SKU、最近入库日与两项占比（分母恒为全量），min_sku 过滤后按库存金额、SKU 数、供应商排序并 top_n 截断。空供应商归入「未设置」。
+- 报表页新增「缺货风险」「供应商绩效」两个前端面板：参数校验、汇总卡、明细表、空态/错误态、独立 CSV 下载、迟到响应保护与版本变化自动重载。
+- 修复 Plus r11 全部问题（报告 `plus-xc-wh-r11.md`，针对 v5.13.0 `8ddb0da`）：P1-1 `_suggestion_decimal` 严格十进制词法/有效位/指数校验并拒绝非零 Decimal 下溢（`service_z=1.00000000000000000000000000001`、`1_._2`、`holding_rate=1e-400`、`order_cost=1e-400` 均 400）；P1-2 `reports` 最早入库日期与数量共用效期过滤（`AVAILABLE_STOCK_SQL`）并保持只读；P2-1 调拨建议目标库位容量约束与跨零件共享递减；P2-2 可信数值列 CSV 原样输出（负大数 Bias 与 JSON 一致）；P2-3 `_outbound_days_conn` 拆互斥 `UNION ALL` 分支并以生产 SQL 做 `EXPLAIN QUERY PLAN` 验证；P2-4 `inventory_provision` 单只读事务（`_aging_conn`）。
+- 新增 tests/test_v514.py 91 条独立回归与 tests/v514_preview.cjs 前端夹具，旧测试文件未改动、旧断言未删改。全量实跑 `Ran 674 tests in 33.340s`、`OK`（583+91）；`git diff --check` 无空白错误；禁用字面量扫描 0 命中。本版本仅使用 Python 标准库、SQLite 与原生前端，无新增运行时依赖。未执行发布打包。
+
 ## v5.13.0（工作区）
 
 - 新增 `GET /api/analytics/demand-forecast` 和 `GET /api/export/demand-forecast.csv`。默认 days=90、horizon=14、alpha=0.30、min_history=7，支持 location_id。出库补零后按 L₁=y₁、Lₜ=αyₜ+(1−α)Lₜ₋₁ 平滑，未来总量为 Lₙ×horizon。返回一步 MAE、RMSE、正需求日期的 MAPE 和有符号偏差。可预测为 ok，非零出库日不足为 insufficient_history，无出库记入 NO_OUTBOUND 排除表。

@@ -1,6 +1,54 @@
-# 仓库同步系统 · Warehouse Sync v5.13.0（开发版）
+# 仓库同步系统 · Warehouse Sync v5.14.0（开发版）
 
 > 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗、调拨或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
+
+## v5.14.0 缺货风险与供应商绩效
+
+报表页新增「缺货风险」「供应商绩效」两个只读面板，各带独立明细 CSV。沿用公开报表读取权限与管理员写权限，每次查询在单个 SQLite 只读事务里取一次东八区业务日快照，不刷新效期缓存、不写流水或审计。同时修复 Plus r11 报出的 2 项 P1 与 4 项 P2（见本节末尾）。
+
+| 报表 | JSON | 明细 CSV |
+|---|---|---|
+| 缺货风险 | `GET /api/analytics/stockout-risk` | `GET /api/export/stockout-risk.csv` |
+| 供应商绩效 | `GET /api/analytics/supplier-scorecard` | `GET /api/export/supplier-scorecard.csv` |
+
+JSON 与 CSV 共用同一参数解析：未知、重复、显式空值、非法或越界参数返回 400。CSV 为 UTF-8 无 BOM、CRLF，表头顺序对应 JSON `rows` 字段，空值留空。服务端生成且通过严格十进制格式校验的数值列（`-?digits(.digits)?`）原样输出，不再被当作公式文本加单引号；用户可控文本列（名称、编码、供应商等）继续完整套用公式注入防护。超过 JavaScript 安全整数范围的整数以十进制字符串传输。
+
+### 缺货风险
+
+| 参数 | 默认值 | 范围 |
+|---|---|---|
+| `days` | 90 | 回看天数 14–365 |
+| `alpha` | 0.30 | 0.05–0.95，最多两位小数，严格十进制词法校验 |
+| `min_history` | 7 | 最少非零出库天数 2–60 |
+| `lead_days` | 7 | 补货提前期 1–180 |
+| `review_days` | 14 | 复核周期 1–90 |
+| `safety_days` | 3 | 安全天数 0–60 |
+| `location_id` | 全库 | 有效且启用的库位 ID，同时限定库存与出库口径 |
+
+出库聚合与需求预测完全同一套口径（活动零件、窗口内有效 `outbound`、按流水去重、按出库切片归属库位）。窗口内无出库的零件列入 `excluded`，原因 `NO_OUTBOUND`。非零出库天数不足 `min_history` 时保留明细并记 `insufficient_history`（`reason=INSUFFICIENT_HISTORY`），`level`、`forecast_daily`、`safety_stock_units`、`reorder_point_units`、`target_units`、`days_covered` 为 null，`suggested_order_units=0`。
+
+设日预测 f = Lₙ（SES 水平，同需求预测），先四舍五入到百分之一件再按整数向上取整：`safety_stock_units=ceil(f×safety_days)`，`reorder_point_units=ceil(f×(lead_days+safety_days))`，`target_units=ceil(f×(lead_days+review_days+safety_days))`，`suggested_order_units=max(0,target_units−当前可用结余)`，`days_covered=floor(stock/f)`（f 为 0 时为 null）。状态判定顺序固定：`stock≤0` → `out_of_stock`；`days_covered≤lead_days` → `critical`；`stock<reorder_point_units` → `warning`；否则 `ok`；不足历史的条目单独为 `insufficient_history`。明细按状态顺序（out_of_stock→critical→warning→ok→insufficient_history）、建议订货量降序、编码升序、ID 升序排列。`summary` 含 `as_of`、窗口、`params`、`warnings`、`product_count`、`status_counts`、`total_suggested_units`、`total_safety_units`、`total_reorder_point_units`。
+
+### 供应商绩效
+
+| 参数 | 默认值 | 范围 |
+|---|---|---|
+| `days` | 90 | 出库统计窗口 14–365 |
+| `top_n` | 不截断 | 可选，1–200 |
+| `min_sku` | 1 | 最少 SKU 数 1–1000 |
+
+供应商取 `parts.supplier` 去首尾空白，空值统一归入「未设置」。按供应商聚合活动零件：`sku_count`、`stock_sku_count`（结余>0）、`stock_qty`、`stock_value_cents`（按移动均价逐项取整到分；缺成本或零成本的 SKU 计入 `missing_cost_sku_count` 且金额按 0）、`outbound_qty`（窗口内有效出库总量）、`outbound_sku_count`、`no_outbound_sku_count`（有库存但窗口内无出库）、`stockout_sku_count`（结余≤0）、`last_inbound_date`（截至快照日最近一笔有效入库的业务日，不限于出库窗口）。`sku_share_pct` 与 `value_share_pct` 的分母始终是全部活动零件（或全部供应商库存金额），不受 `min_sku`/`top_n` 影响，以整数万分位四舍五入到两位小数。先用 `min_sku` 过滤，再按 `stock_value_cents` 降序、`sku_count` 降序、供应商名码点升序排序，超过 `top_n` 截断并置 `truncated=true`。`summary` 含 `supplier_count`（过滤后）、`total_sku_count`、`total_stock_qty`、`total_stock_value_cents`、`total_outbound_qty`、`truncated`。
+
+### v5.14.0 同步修复的 Plus r11 问题
+
+- P1-1 补货/缺货参数严格校验：`_suggestion_decimal` 改为对原始字符串做严格十进制词法、有效位与指数范围校验，拒绝 `1e-400` 等下溢为 0 的极小值和 `1_._2` 等脏格式，并校验 Decimal→float→Decimal 可无损回显，回显参数与计算使用同一规范化值。`service_z=1.00000000000000000000000000001`、`service_z=1_._2`、`holding_rate=1e-400`、`order_cost=1e-400` 均返回 400。
+- P1-2 旧报表呆滞清单：`reports` 开始固定一次业务日，`first_dates` 与数量查询共用 `AVAILABLE_STOCK_SQL`（`status='available' AND (expiry_date='' OR expiry_date>=?)`），已过期但尚未刷新状态的批次不再污染最早入库日期，仍保持只读事务。
+- P2-1 调拨建议容量：批量读取目标库位 `capacity` 与全部正数量实物占用（含隔离等非 available），可调拨量 = min(来源剩余盈余, 目标剩余缺口, 目标剩余容量)，同一目标跨零件共享递减的剩余容量，容量不足的未满足需求写入 `warnings`（`kind=insufficient_capacity`）。
+- P2-2 可信数值 CSV：见上文 CSV 说明，负的大数 Bias 与 JSON 完全一致且无前导单引号。
+- P2-3 出库索引：`_outbound_days_conn` 把正常日期范围与无法解析日期拆成互斥 `UNION ALL` 分支，生产 SQL 经 `EXPLAIN QUERY PLAN` 验证命中 `(kind, date(created_at,'+8 hours'))` 索引前缀。
+- P2-4 净值计提一致性：抽出接收现有连接的 `_aging_conn`，`inventory_provision` 在单个显式只读事务内完成参考售价读取、库龄/成本读取与金额分配。
+
+新增回归见 `tests/test_v514.py` 与 `tests/v514_preview.cjs`。全量命令为 `python -X utf8 -m unittest discover -s tests`。
 
 ## v5.13.0 需求预测与循环盘点计划
 

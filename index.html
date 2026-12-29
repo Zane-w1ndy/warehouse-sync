@@ -129,6 +129,32 @@
 
       <section class="page-section" id="reports">
         <article class="panel analysis-panel planning-panel">
+          <div class="panel-heading"><div><h2>缺货风险</h2><p>按出库预测和可用库存估算覆盖天数。建议订货量覆盖提前期、复核周期和安全天数，仅供采购参考。</p></div></div>
+          <form id="stockout-form" class="report-filter">
+            <label>回看天数<input id="stockout-days" type="number" min="14" max="365" value="90" required></label>
+            <label>平滑系数 α<input id="stockout-alpha" type="number" min="0.05" max="0.95" step="0.01" value="0.30" required></label>
+            <label>最少出库天数<input id="stockout-min" type="number" min="2" max="60" value="7" required></label>
+            <label>提前期（天）<input id="stockout-lead" type="number" min="1" max="180" value="7" required></label>
+            <label>复核周期（天）<input id="stockout-review" type="number" min="1" max="90" value="14" required></label>
+            <label>安全天数<input id="stockout-safety" type="number" min="0" max="60" value="3" required></label>
+            <label>库位 ID（可空）<input id="stockout-location" type="number" min="1" placeholder="全部"></label>
+            <button class="button button-primary" type="submit">查询缺货风险</button>
+            <button id="export-stockout" class="button button-ghost" type="button" disabled>下载缺货风险 CSV</button>
+          </form>
+          <div id="stockout-content" aria-live="polite"><div class="empty-state">查询后显示风险等级和建议订货量</div></div>
+        </article>
+        <article class="panel analysis-panel planning-panel">
+          <div class="panel-heading"><div><h2>供应商绩效</h2><p>按供应商比较库存金额、出库和缺货情况。总计和占比以全部在用零件为基准，最近入库日不限回看天数。</p></div></div>
+          <form id="scorecard-form" class="report-filter">
+            <label>出库回看天数<input id="scorecard-days" type="number" min="14" max="365" value="90" required></label>
+            <label>最多显示（家）<input id="scorecard-top" type="number" min="1" max="200" placeholder="全部"></label>
+            <label>最少 SKU 数<input id="scorecard-min" type="number" min="1" max="1000" value="1" required></label>
+            <button class="button button-primary" type="submit">查询供应商绩效</button>
+            <button id="export-scorecard" class="button button-ghost" type="button" disabled>下载供应商绩效 CSV</button>
+          </form>
+          <div id="scorecard-content" aria-live="polite"><div class="empty-state">查询后按库存金额从高到低显示供应商</div></div>
+        </article>
+        <article class="panel analysis-panel planning-panel">
           <div class="panel-heading"><div><h2>需求预测</h2><p>按每日出库量做简单指数平滑，缺失日按零计算。由历史逐日预测误差评估可靠性。</p></div></div>
           <form id="forecast-form" class="report-filter">
             <label>历史天数<input id="forecast-days" type="number" min="14" max="365" value="90" required></label>
@@ -284,7 +310,7 @@
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v5.13.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v5.14.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 

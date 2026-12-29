@@ -46,7 +46,7 @@ import external_db
 from external_db import AppError, EXTERNAL_FIELDS, FIELD_LABELS
 
 
-APP_VERSION = "5.13.0"
+APP_VERSION = "5.14.0"
 BUSINESS_TZ = timezone(timedelta(hours=8))
 MAX_STOCK_QUANTITY = 1000000000
 SCHEMA_VERSION = 5
@@ -142,6 +142,9 @@ MAX_SAFE_INTEGER = 2**53 - 1
 MAX_FEFO_QUANTITY = MAX_SAFE_INTEGER
 PLANNING_DEFAULTS = {
     "demand-forecast": {"days": 90, "horizon": 14, "alpha": "0.30", "min_history": 7, "location_id": None},
+    "stockout-risk": {"days": 90, "alpha": "0.30", "min_history": 7, "lead_days": 7,
+                      "review_days": 14, "safety_days": 3, "location_id": None},
+    "supplier-scorecard": {"days": 90, "top_n": None, "min_sku": 1},
     "cycle-count-plan": {"as_of": None, "a_days": 7, "b_days": 14, "c_days": 30, "lookback_days": 180,
                          "horizon_days": 30, "include_never_counted": True, "location_id": None},
 }
@@ -151,9 +154,20 @@ PLANNING_COLUMNS = {
     "demand-forecast": ("product_id", "code", "name", "unit", "history_days", "nonzero_days", "total_outbound",
                         "avg_daily", "last_outbound_date", "level", "forecast_daily", "forecast_total", "mae",
                         "rmse", "mape_pct", "bias", "status", "reason"),
+    "stockout-risk": ("product_id", "code", "name", "unit", "stock", "level", "forecast_daily",
+                      "safety_stock_units", "reorder_point_units", "target_units", "suggested_order_units",
+                      "days_covered", "status", "reason"),
+    "supplier-scorecard": ("supplier", "sku_count", "stock_sku_count", "stock_qty", "stock_value_cents",
+                            "missing_cost_sku_count", "outbound_qty", "outbound_sku_count", "no_outbound_sku_count",
+                            "stockout_sku_count", "last_inbound_date", "sku_share_pct", "value_share_pct"),
     "cycle-count-plan": ("product_id", "code", "name", "abc_class", "stock", "amount_cents", "interval_days",
                          "last_count_date", "next_due_date", "overdue_days", "status", "in_window", "priority_score"),
 }
+RISK_STATUSES = ("out_of_stock", "critical", "warning", "ok", "insufficient_history")
+AVAILABLE_STOCK_SQL = "status='available' AND (expiry_date='' OR expiry_date>=?)"
+VALID_MOVEMENT_SQL = """m.id NOT IN (
+    SELECT l.movement_id FROM count_lines l JOIN count_sheets s ON s.id=l.sheet_id
+    WHERE l.movement_id IS NOT NULL AND (s.status<>'posted' OR s.reversed_at<>''))"""
 UTILIZATION_PATHS = {"/api/analytics/location-utilization", "/api/export/location-utilization.csv"}
 STOCK_ANALYSIS_PATHS = {"/api/analytics/slow-moving", "/api/export/slow-moving.csv",
                         "/api/analytics/stock-flow", "/api/export/stock-flow.csv",
@@ -977,6 +991,13 @@ class WarehouseStore:
             raise
         finally:
             connection.close()
+
+    @contextmanager
+    def _read_snapshot(self):
+        with self.connect() as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            yield connection
 
     @staticmethod
     def _has_v50_movement_fk(connection: sqlite3.Connection) -> bool:
@@ -2407,7 +2428,7 @@ class WarehouseStore:
     @classmethod
     def _exact_parts_conn(cls, connection: sqlite3.Connection, rows, today=None, location_id=None) -> list[dict[str, Any]]:
         parts = [dict(row) for row in rows]
-        sql = "SELECT part_id,SUM(quantity) FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?)"
+        sql = f"SELECT part_id,SUM(quantity) FROM stock_items WHERE {AVAILABLE_STOCK_SQL}"
         args = [today or cls._today()]
         if location_id is not None:
             sql += " AND location_id=?"
@@ -4060,84 +4081,86 @@ class WarehouseStore:
         return limits
 
     def aging(self, buckets="30,60,90", location_id="", part_id="", group_by="part", as_of=None):
+        with self._read_snapshot() as connection:
+            return self._aging_conn(connection, buckets, location_id, part_id, group_by, as_of)
+
+    def _aging_conn(self, connection, buckets, location_id="", part_id="", group_by="part", as_of=None):
         limits = self._aging_buckets(buckets)
         if group_by not in {'part', 'location'}:
             raise AppError('group_by 必须为 part 或 location')
         today = date.fromisoformat(self._report_date(as_of))
         labels = [f'{lo}-{hi}' for lo, hi in zip([0] + [n + 1 for n in limits], limits)] + [f'{limits[-1]}+']
-        with self.connect() as connection:
-            connection.execute('BEGIN')
-            location_id, part_id = self._analysis_filters_conn(connection, location_id, part_id)
-            sql = '''SELECT s.*,p.code,p.name,p.unit,l.code AS location_code FROM stock_items s
-                JOIN parts p ON p.id=s.part_id JOIN locations l ON l.id=s.location_id WHERE s.quantity>0'''
-            # 尾差先按全库稳定顺序归属，再筛选，独立查询仍可按整数金额对账。
-            rows = connection.execute(sql + ' ORDER BY s.part_id,s.location_id,s.batch,s.id').fetchall()
-            layers = [(row, self._receipt_layers(row)) for row in rows]
-            wanted = {(r['part_id'], r['batch']) for r, ls in layers if any(business_date(stamp) is None for stamp, _ in ls)}
-            origins = self._aging_origins_conn(connection, wanted)
-            details, raw_amounts = [], []
-            for row, ls in layers:
-                # 较新入库层优先承接金额尾差，不改变业务出库的 FIFO 顺序。
-                for layer_index, (stamp, quantity) in enumerate(reversed(ls)):
-                    received, basis = business_date(stamp), 'receipt_layer'
-                    if received is None:
-                        received, basis = origins.get((row['part_id'], row['batch'])), 'earliest_inbound_inferred'
-                    age = max(0, (today - received).days) if received else None
-                    index = next((i for i, limit in enumerate(limits) if age <= limit), len(limits)) if age is not None else None
-                    cost = row['unit_cost']
-                    value = Decimal(str(cost)) * quantity if cost is not None and cost >= 0 else None
-                    details.append({**{k: row[k] for k in ('part_id','code','name','unit','batch','serial_no','location_id','location_code','status','expiry_date')},
-                        'stock_item_id': row['id'], 'layer_index': layer_index, 'quantity': quantity,
-                        'received_date': received.isoformat() if received else None, 'basis': basis if received else 'unknown',
-                        'age_days': age, 'bucket': labels[index] if index is not None else 'unknown',
-                        'future_received_date': bool(received and received > today), 'future_date': bool(received and received > today), 'unit_cost': cost, 'missing_cost': value is None})
-                    raw_amounts.append(value)
-            for item, units in zip(details, self._allocate_money(raw_amounts)):
-                item['amount_units'] = units
-                item['amount'] = units / 10000 if units is not None else None
-            details = [i for i in details if (location_id is None or i['location_id'] == location_id)
-                       and (part_id is None or i['part_id'] == part_id)]
-            def summarize(entries, identity):
-                qty = sum(i['quantity'] for i in entries)
-                known = sum(i['quantity'] for i in entries if i['age_days'] is not None)
-                units = sum(i['amount_units'] or 0 for i in entries)
-                missing = sum(i['quantity'] for i in entries if i['missing_cost'])
-                unknown = [i for i in entries if i['age_days'] is None]
-                return {**identity, 'quantity': qty, 'known_cost_quantity': qty - missing, 'missing_cost_quantity': missing,
-                    'amount_units': units, 'amount': units / 10000 if qty > missing or not qty else None,
-                    'unknown_age_quantity': sum(i['quantity'] for i in unknown),
-                    'unknown_age_amount': sum(i['amount_units'] or 0 for i in unknown) / 10000,
-                    'unknown_age_missing_cost_quantity': sum(i['quantity'] for i in unknown if i['missing_cost']),
-                    'future_received_quantity': sum(i['quantity'] for i in entries if i['future_received_date']),
-                    'average_age_days': round(sum(i['age_days'] * i['quantity'] for i in entries if i['age_days'] is not None) / known, 4) if known else None}
-            def grouped(fields):
-                groups = {}
-                for item in details:
-                    groups.setdefault(tuple(item[f] for f in fields), []).append(item)
-                result = []
-                for entries in groups.values():
-                    first = entries[0]
-                    identity = {k: first[k] for k in ('part_id','code','name','unit')}
-                    identity.update({f: first[f] for f in fields})
-                    result.append(summarize(entries, identity))
-                return result
-            items = grouped(('part_id', 'location_id') if group_by == 'location' else ('part_id',))
-            entry_groups = {}
+        location_id, part_id = self._analysis_filters_conn(connection, location_id, part_id)
+        sql = '''SELECT s.*,p.code,p.name,p.unit,l.code AS location_code FROM stock_items s
+            JOIN parts p ON p.id=s.part_id JOIN locations l ON l.id=s.location_id WHERE s.quantity>0'''
+        # 尾差先按全库稳定顺序归属，再筛选，独立查询仍可按整数金额对账。
+        rows = connection.execute(sql + ' ORDER BY s.part_id,s.location_id,s.batch,s.id').fetchall()
+        layers = [(row, self._receipt_layers(row)) for row in rows]
+        wanted = {(r['part_id'], r['batch']) for r, ls in layers if any(business_date(stamp) is None for stamp, _ in ls)}
+        origins = self._aging_origins_conn(connection, wanted)
+        details, raw_amounts = [], []
+        for row, ls in layers:
+            # 较新入库层优先承接金额尾差，不改变业务出库的 FIFO 顺序。
+            for layer_index, (stamp, quantity) in enumerate(reversed(ls)):
+                received, basis = business_date(stamp), 'receipt_layer'
+                if received is None:
+                    received, basis = origins.get((row['part_id'], row['batch'])), 'earliest_inbound_inferred'
+                age = max(0, (today - received).days) if received else None
+                index = next((i for i, limit in enumerate(limits) if age <= limit), len(limits)) if age is not None else None
+                cost = row['unit_cost']
+                value = Decimal(str(cost)) * quantity if cost is not None and cost >= 0 else None
+                details.append({**{k: row[k] for k in ('part_id','code','name','unit','batch','serial_no','location_id','location_code','status','expiry_date')},
+                    'stock_item_id': row['id'], 'layer_index': layer_index, 'quantity': quantity,
+                    'received_date': received.isoformat() if received else None, 'basis': basis if received else 'unknown',
+                    'age_days': age, 'bucket': labels[index] if index is not None else 'unknown',
+                    'future_received_date': bool(received and received > today), 'future_date': bool(received and received > today), 'unit_cost': cost, 'missing_cost': value is None})
+                raw_amounts.append(value)
+        for item, units in zip(details, self._allocate_money(raw_amounts)):
+            item['amount_units'] = units
+            item['amount'] = units / 10000 if units is not None else None
+        details = [i for i in details if (location_id is None or i['location_id'] == location_id)
+                   and (part_id is None or i['part_id'] == part_id)]
+        def summarize(entries, identity):
+            qty = sum(i['quantity'] for i in entries)
+            known = sum(i['quantity'] for i in entries if i['age_days'] is not None)
+            units = sum(i['amount_units'] or 0 for i in entries)
+            missing = sum(i['quantity'] for i in entries if i['missing_cost'])
+            unknown = [i for i in entries if i['age_days'] is None]
+            return {**identity, 'quantity': qty, 'known_cost_quantity': qty - missing, 'missing_cost_quantity': missing,
+                'amount_units': units, 'amount': units / 10000 if qty > missing or not qty else None,
+                'unknown_age_quantity': sum(i['quantity'] for i in unknown),
+                'unknown_age_amount': sum(i['amount_units'] or 0 for i in unknown) / 10000,
+                'unknown_age_missing_cost_quantity': sum(i['quantity'] for i in unknown if i['missing_cost']),
+                'future_received_quantity': sum(i['quantity'] for i in entries if i['future_received_date']),
+                'average_age_days': round(sum(i['age_days'] * i['quantity'] for i in entries if i['age_days'] is not None) / known, 4) if known else None}
+        def grouped(fields):
+            groups = {}
             for item in details:
-                key = (item['part_id'], item['location_id'] if group_by == 'location' else None)
-                entry_groups.setdefault(key, []).append(item)
-            for group in items:
-                group.setdefault('location_id', None)
-                entries = entry_groups[(group['part_id'], group['location_id'])]
-                group['location_code'] = entries[0]['location_code'] if group_by == 'location' else None
-                group['buckets'] = [summarize([i for i in entries if i['bucket'] == label], {'key': label}) for label in labels]
-            totals = summarize(details, {})
-            totals['amount'] = totals['amount_units'] / 10000
-            items.sort(key=lambda i: (-i['amount_units'], i['part_id'], i['location_id'] or 0))
-            details.sort(key=lambda i: (-(i['amount_units'] or 0), i['part_id'], i['location_id'], i['batch'], i['stock_item_id'], i['layer_index']))
-            return {'as_of': today.isoformat(), 'buckets': labels, 'group_by': group_by, 'items': items, 'details': details,
-                'by_batch': grouped(('part_id','batch')), 'by_location': grouped(('part_id','location_id')), 'by_part': grouped(('part_id',)),
-                'totals': totals, 'formula': '按东八区日期统计全部正结余实物，未来日期夹为0并标记；日期缺口仅按匹配入库或期初审计推断，无法确定为unknown；未知库龄金额单列。金额按万分之一元累计舍入，尾差按零件/库位/批次/库存ID/入库层顺序分配。'}
+                groups.setdefault(tuple(item[f] for f in fields), []).append(item)
+            result = []
+            for entries in groups.values():
+                first = entries[0]
+                identity = {k: first[k] for k in ('part_id','code','name','unit')}
+                identity.update({f: first[f] for f in fields})
+                result.append(summarize(entries, identity))
+            return result
+        items = grouped(('part_id', 'location_id') if group_by == 'location' else ('part_id',))
+        entry_groups = {}
+        for item in details:
+            key = (item['part_id'], item['location_id'] if group_by == 'location' else None)
+            entry_groups.setdefault(key, []).append(item)
+        for group in items:
+            group.setdefault('location_id', None)
+            entries = entry_groups[(group['part_id'], group['location_id'])]
+            group['location_code'] = entries[0]['location_code'] if group_by == 'location' else None
+            group['buckets'] = [summarize([i for i in entries if i['bucket'] == label], {'key': label}) for label in labels]
+        totals = summarize(details, {})
+        totals['amount'] = totals['amount_units'] / 10000
+        items.sort(key=lambda i: (-i['amount_units'], i['part_id'], i['location_id'] or 0))
+        details.sort(key=lambda i: (-(i['amount_units'] or 0), i['part_id'], i['location_id'], i['batch'], i['stock_item_id'], i['layer_index']))
+        return {'as_of': today.isoformat(), 'buckets': labels, 'group_by': group_by, 'items': items, 'details': details,
+            'by_batch': grouped(('part_id','batch')), 'by_location': grouped(('part_id','location_id')), 'by_part': grouped(('part_id',)),
+            'totals': totals, 'formula': '按东八区日期统计全部正结余实物，未来日期夹为0并标记；日期缺口仅按匹配入库或期初审计推断，无法确定为unknown；未知库龄金额单列。金额按万分之一元累计舍入，尾差按零件/库位/批次/库存ID/入库层顺序分配。'}
 
     def loans_outstanding(self, overdue_days=30, limit=100, offset=0, _export_all=False):
         overdue_days = self._analysis_limit(overdue_days, 'overdue_days', 3650)
@@ -4451,9 +4474,10 @@ class WarehouseStore:
         days = as_int(days, "days", 1)
         if days not in {7, 30, 90}:
             raise AppError("days 只能是 7、30 或 90")
-        start = (date.fromisoformat(WarehouseStore._today()) - timedelta(days=days - 1)).isoformat()
-        with self._write_lock, self.connect() as connection:
-            connection.execute("BEGIN")
+        today = self._today()
+        end = date.fromisoformat(today)
+        start = (end - timedelta(days=days - 1)).isoformat()
+        with self._write_lock, self._read_snapshot() as connection:
             daily_out = {row["day"]: row["quantity"] for row in connection.execute(
                 "SELECT date(created_at,'+8 hours') AS day,SUM(quantity) AS quantity FROM movements WHERE kind='outbound' AND date(created_at,'+8 hours')>=? GROUP BY day", (start,)).fetchall()}
             daily_out = {key: int(value) for key, value in daily_out.items()}
@@ -4477,9 +4501,10 @@ class WarehouseStore:
             for item in top:
                 item['quantity'] = int(item['quantity'])
             top = sorted(top, key=lambda i: (-i['quantity'], i['code'], i['part_id']))[:20]
-            exact_parts = self._exact_parts_conn(connection, connection.execute("SELECT * FROM parts"))
+            exact_parts = self._exact_parts_conn(connection, connection.execute("SELECT * FROM parts"), today)
             current_stocks = {p["id"]: p["stock"] for p in exact_parts}
-            first_dates = {r[0]: r[1] for r in connection.execute("SELECT part_id,MIN(received_at) FROM stock_items WHERE status='available' AND received_at<>'' AND quantity>0 GROUP BY part_id")}
+            first_dates = dict(connection.execute(f"""SELECT part_id, MIN(received_at) FROM stock_items
+                WHERE {AVAILABLE_STOCK_SQL} AND quantity>0 AND received_at<>'' GROUP BY part_id""", (today,)))
             for item in top:
                 current_stock = current_stocks.get(item["part_id"], 0)
                 apply_turnover(item, "part_id", current_stock or 0)
@@ -4487,7 +4512,7 @@ class WarehouseStore:
                 "SELECT date(created_at,'+8 hours') AS day,SUM(quantity) AS quantity FROM movements WHERE kind='inbound' AND date(created_at,'+8 hours')>=? GROUP BY day", (start,)).fetchall()}
             daily = []
             for offset in range(days):
-                day = date.fromisoformat(WarehouseStore._today()) - timedelta(days=days - 1 - offset)
+                day = end - timedelta(days=days - 1 - offset)
                 key = day.isoformat()
                 daily.append({"date": key, "inbound": int(daily_in.get(key, 0) or 0), "outbound": int(daily_out.get(key, 0) or 0)})
             parts = sorted((p for p in exact_parts if p["active"] and p["stock"] > 0), key=lambda p: (-p["stock"], p["id"]))
@@ -5693,13 +5718,17 @@ class WarehouseStore:
         return origins
 
     def inventory_provision(self, location_id="", part_id="", as_of=None, model="age_schedule"):
+        with self._read_snapshot() as connection:
+            return self._provision_conn(connection, location_id, part_id, as_of, model)
+
+    def _provision_conn(self, connection, location_id, part_id, as_of, model):
         if model not in {"age_schedule", "nrv"}:
             raise AppError("model 必须是 age_schedule 或 nrv")
         # 所有模型先全局分配，再筛选，比例计提与净值计提各自守恒。
-        with self.connect() as connection:
-            location_id, part_id = self._analysis_filters_conn(connection, location_id, part_id)
-            prices = {r[0]: r[1] for r in connection.execute("SELECT id,unit_price FROM parts")}
-        report = self.aging('90,180,365', as_of=as_of)
+        today = self._today()
+        location_id, part_id = self._analysis_filters_conn(connection, location_id, part_id)
+        prices = dict(connection.execute("SELECT id,unit_price FROM parts"))
+        report = self._aging_conn(connection, '90,180,365', as_of=today if as_of is None else as_of)
         details = sorted(report['details'], key=lambda i: (i['part_id'],i['location_id'],i['batch'],i['stock_item_id'],i['layer_index']))
         raw = []
         for item in details:
@@ -5718,7 +5747,7 @@ class WarehouseStore:
             valid_price = price is not None and math.isfinite(price) and price > 0
             item['reference_price'] = price if valid_price else None
             item['price_basis'] = 'current_parts_unit_price' if valid_price else 'missing_reference_price'
-            item['reference_price_as_of'] = self._today()
+            item['reference_price_as_of'] = today
             item['nrv_reason'] = 'missing_cost' if item['missing_cost'] else 'missing_reference_price' if not valid_price else 'reference_price_without_selling_costs'
             item['as_of'] = report['as_of']
         net_raw = [Decimal(str(i['reference_price'])) * i['quantity'] if i['reference_price'] is not None else None for i in details]
@@ -5766,18 +5795,23 @@ class WarehouseStore:
 
     @staticmethod
     def _suggestion_decimal(value, field, maximum=None, two_places=False):
-        try:
-            result = Decimal(str(value))
-        except (InvalidOperation, ValueError, TypeError) as exc:
-            raise AppError(field + " 必须是有限非负数") from exc
-        if isinstance(value, bool) or not result.is_finite() or result < 0 or (maximum is not None and result > maximum):
+        # 必须先校验原文。Decimal 接受下划线，且算术运算会受上下文精度影响。
+        raw = str(value)
+        if two_places:
+            if not re.fullmatch(r"[+-]?(?:[0-9]{1,17}(?:\.[0-9]{1,2})?|\.[0-9]{1,2})", raw):
+                raise AppError(field + " 必须是普通十进制数，最多两位小数")
+        elif not re.fullmatch(r"[+-]?(?:[0-9]{1,17}(?:\.[0-9]{1,17})?|\.[0-9]{1,17})(?:[eE][+-]?[0-9]{1,3})?", raw):
+            raise AppError(field + " 必须是有限十进制数，最多17位有效数字")
+        result = Decimal(raw)
+        if result < 0 or (maximum is not None and result > maximum):
             raise AppError(field + " 超出允许范围")
-        if two_places and result * 100 != (result * 100).to_integral_value():
-            raise AppError(field + " 最多两位小数")
-        # JSON 数值回显必须有限；拒绝超出 Python 浮点表示范围的输入。
-        if not math.isfinite(float(result)):
-            raise AppError(field + " 超出有限数范围")
-        return result
+        if len(result.as_tuple().digits) > 17 or not -324 <= result.adjusted() <= 308:
+            raise AppError(field + " 有效位数或指数超出范围")
+        # JSON 数值回读必须得到计算使用的同一个十进制值，包括极小的非零值。
+        echo = float(result)
+        if not math.isfinite(echo) or (result and not echo) or Decimal(str(echo)) != result:
+            raise AppError(field + " 无法作为有限数值精确回显")
+        return result if result else Decimal(0)
 
     @staticmethod
     def _ceil_fraction(value):
@@ -5803,12 +5837,17 @@ class WarehouseStore:
         global_days, local_days, warnings = defaultdict(Counter), defaultdict(Counter), []
         # 正常盘点差异和冲销有独立 kind。兼容旧单据中仍关联普通出库的失效明细。
         # 一次读取汇总及库位切片；全局需求仅按流水ID计一次，避免多切片重复。
-        rows = connection.execute("""SELECT m.id,m.part_id,m.quantity,m.created_at,m.location_id,
-            i.id AS item_id,i.location_id AS item_location,i.quantity AS item_quantity FROM movements m
+        rows = connection.execute(f"""SELECT m.id,m.part_id,m.quantity,m.created_at,m.location_id,
+            i.id AS item_id,i.location_id AS item_location,i.quantity AS item_quantity
+            FROM (
+                SELECT id,part_id,quantity,created_at,location_id FROM movements
+                WHERE kind='outbound' AND date(created_at,'+8 hours')>=?
+                UNION ALL
+                SELECT id,part_id,quantity,created_at,location_id FROM movements
+                WHERE kind='outbound' AND date(created_at,'+8 hours') IS NULL
+            ) m
             LEFT JOIN movement_items i ON i.movement_id=m.id AND i.direction='out'
-            WHERE m.kind='outbound' AND (date(m.created_at,'+8 hours')>=? OR date(m.created_at,'+8 hours') IS NULL)
-            AND m.id NOT IN (SELECT l.movement_id FROM count_lines l JOIN count_sheets s ON s.id=l.sheet_id
-                             WHERE l.movement_id IS NOT NULL AND (s.status<>'posted' OR s.reversed_at<>''))
+            WHERE {VALID_MOVEMENT_SQL}
             ORDER BY m.id,i.id""", (start.isoformat(),))
         for movement_id, group in groupby(rows, key=lambda r: r['id']):
             slices = list(group)
@@ -5849,9 +5888,9 @@ class WarehouseStore:
             'SELECT * FROM parts WHERE active=1 ORDER BY id'), today.isoformat())}
         global_days, local_days, warnings = self._outbound_days_conn(connection, parts, start, today, clamp_future=True)
         stocks = Counter()
-        for row in connection.execute("SELECT part_id,location_id,quantity FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?)", (today.isoformat(),)):
+        for row in connection.execute(f"SELECT part_id,location_id,quantity FROM stock_items WHERE {AVAILABLE_STOCK_SQL}", (today.isoformat(),)):
             stocks[(row['part_id'], row['location_id'])] += int(row['quantity'])
-        locations = {r['id']: dict(r) for r in connection.execute('SELECT id,code,name FROM locations WHERE active=1 ORDER BY id')}
+        locations = {r['id']: dict(r) for r in connection.execute('SELECT id,code,name,capacity FROM locations WHERE active=1 ORDER BY id')}
         for part in parts.values():
             if part['stock_exception']:
                 warnings.append({'kind': part['stock_exception'], 'part_id': part['id']})
@@ -5900,6 +5939,13 @@ class WarehouseStore:
         with self.connect() as connection:
             connection.execute('BEGIN')
             parts, _, daily, stocks, locations, warnings, start, today = self._demand_snapshot_conn(connection, days)
+            # 目标容量按实物扣减，包含隔离、已过期及停用零件。未执行的调出不释放容量。
+            remaining = {loc: row['capacity'] for loc, row in locations.items() if row['capacity'] is not None}
+            if remaining:
+                for loc, occupied in connection.execute("""SELECT location_id,SUM(quantity) FROM stock_items
+                        WHERE quantity>0 GROUP BY location_id"""):
+                    if loc in remaining:
+                        remaining[loc] = max(0, remaining[loc] - int(occupied))
             balances = defaultdict(list)
             for part_id, location_id in sorted(set(stocks) | set(daily)):
                 if part_id not in parts or location_id not in locations:
@@ -5915,9 +5961,14 @@ class WarehouseStore:
                 targets = sorted((r.copy() for r in entries if r['deficit']), key=lambda r: (-r['deficit'], r['location_id']))
                 donor_index = 0
                 for target in targets:
+                    loc = target['location_id']
                     while target['deficit'] and donor_index < len(donors):
                         donor = donors[donor_index]
-                        qty = min(donor['surplus'], target['deficit'])
+                        qty = min(donor['surplus'], target['deficit'], remaining.get(loc, target['deficit']))
+                        if not qty:
+                            break
+                        if loc in remaining:
+                            remaining[loc] -= qty
                         p = parts[part_id]
                         items.append({'part_id': part_id, 'product': p['code'], 'code': p['code'], 'name': p['name'], 'unit': p['unit'],
                             'from_location_id': donor['location_id'], 'from_location': locations[donor['location_id']]['code'],
@@ -5929,12 +5980,16 @@ class WarehouseStore:
                         target['deficit'] -= qty
                         if not donor['surplus']:
                             donor_index += 1
+                    if target['deficit'] and remaining.get(loc) == 0:
+                        warnings.append({'kind': 'insufficient_capacity', 'part_id': part_id,
+                                         'location_id': loc, 'location': locations[loc]['code'],
+                                         'unmet_qty': target['deficit']})
             items.sort(key=lambda r: (r['urgency'] != 'high', -r['qty'], r['code'], r['part_id'], r['from_location_id'], r['to_location_id']))
             total = len(items)
             return {'as_of': today, 'start_date': start, 'items': items[:maximum], 'rows': items[:maximum],
                 'total': total, 'truncated': total > maximum, 'warnings': warnings,
                 'parameters': {'days': days, 'lead_time_days': lead, 'service_z': float(z), 'max_suggestions': maximum, 'coverage_days': 14},
-                'formula': '需求按出库库位分日补0，与补货共用ROP；盈余=max(0,可用结余-ROP-14天日均需求覆盖缓冲)，缺口=max(0,ROP-结余)。同零件盈余/缺口分别按数量降序、库位ID升序配对。仅供核对，未生成调拨单，执行前需复核容量、批次和效期。'}
+                'formula': '需求按出库库位分日补0，与补货共用ROP；盈余=max(0,可用结余-ROP-14天日均需求覆盖缓冲)，缺口=max(0,ROP-结余)。按零件ID升序，同零件盈余/缺口分别按数量降序、库位ID升序配对。目标库位全部状态实物共占容量，各零件共享剩余空间。仅供核对，未生成调拨单，执行前需复核容量、批次和效期。'}
 
     def export_suggestions_csv(self, kind, **parameters):
         report = self.replenishment_advice(**parameters) if kind == 'replenishment' else self.transfer_suggestions(**parameters)
@@ -5951,14 +6006,32 @@ class WarehouseStore:
 
     @contextmanager
     def _planning_snapshot(self, params):
-        with self.connect() as connection:
-            connection.execute("PRAGMA query_only=ON")
-            connection.execute("BEGIN")
-            if params["location_id"] is not None:
+        with self._read_snapshot() as connection:
+            if params.get("location_id") is not None:
                 loc = as_int(params["location_id"], "location_id", 1)
                 self._resolve_location_conn(connection, loc, "location_id", by="id")
                 params["location_id"] = loc
             yield connection
+
+    def _planning_demand_conn(self, connection, params, *, with_stock):
+        """在同一只读快照内固定业务日、活动零件范围、可用结余和有效出库日桶。"""
+        today = date.fromisoformat(self._today())
+        start = today - timedelta(days=params["days"] - 1)
+        location = params.get("location_id")
+        records = connection.execute("""SELECT id,code,name,unit,supplier,avg_cost,unit_price
+                                        FROM parts WHERE active=1 ORDER BY code,id""")
+        if with_stock:
+            records = self._exact_parts_conn(connection, records, today.isoformat(), location)
+        parts = {p["id"]: p for p in records}
+        daily, local, warnings = self._outbound_days_conn(connection, parts, start, today, clamp_future=False)
+        if location is not None:
+            daily = {pid: buckets for (pid, loc), buckets in local.items() if loc == location}
+        if with_stock:
+            warnings.extend({"kind": p["stock_exception"], "part_id": p["id"]}
+                            for p in parts.values() if p["stock_exception"])
+        summary = {"as_of": today.isoformat(), "window_start": start.isoformat(), "window_end": today.isoformat(),
+                   "params": params, "warnings": warnings}
+        return summary, parts, daily
 
     @staticmethod
     def _forecast_number(value):
@@ -5971,52 +6044,55 @@ class WarehouseStore:
         return float(rounded) if rounded else 0.0
 
     @staticmethod
-    def _ses_backtest(series, alpha, horizon):
+    def _ses_backtest(series, alpha, horizon=None):
+        """两种报表共用未舍入的递推。未指定预测期时只求末日水平。"""
         level = Decimal(series[0])
         absolute = squared = signed = relative = Decimal(0)
         positive = 0
         for actual in series[1:]:
             error = actual - level
+            level += alpha * error
+            if horizon is None:
+                continue
             absolute += abs(error)
             squared += error * error
             signed += error
             if actual:
                 relative += abs(error) / actual
                 positive += 1
-            level += alpha * error
+        if horizon is None:
+            return {"level": level}
         steps = len(series) - 1
         return {"level": level, "forecast_daily": level, "forecast_total": level * horizon,
                 "mae": absolute / steps, "rmse": (squared / steps).sqrt(),
                 "mape_pct": relative * 100 / positive if positive else None, "bias": signed / steps}
 
-    def demand_forecast(self, **options):
-        params = self._planning_params("demand-forecast", options)
+    def _ses_inputs(self, params, *, with_stock):
         days = params["days"] = self._analysis_limit(params["days"], "days", 365, 14)
-        horizon = params["horizon"] = self._analysis_limit(params["horizon"], "horizon", 90)
-        minimum = params["min_history"] = self._analysis_limit(params["min_history"], "min_history", 60, 2)
-        if not re.fullmatch(r"0?\.[0-9]{1,2}", str(params["alpha"])):
-            raise AppError("alpha 必须是 0.05 到 0.95 之间的数，最多两位小数")
+        params["min_history"] = self._analysis_limit(params["min_history"], "min_history", 60, 2)
         alpha = self._suggestion_decimal(params["alpha"], "alpha", Decimal("0.95"), True)
         if alpha < Decimal("0.05"):
             raise AppError("alpha 不能小于 0.05")
         params["alpha"] = float(alpha)
         with self._planning_snapshot(params) as connection:
-            today = date.fromisoformat(self._today())
-            start = today - timedelta(days=days - 1)
-            parts = {p["id"]: p for p in connection.execute(
-                "SELECT id,code,name,unit FROM parts WHERE active=1 ORDER BY code,id")}
-            daily, local, warnings = self._outbound_days_conn(connection, parts, start, today, clamp_future=False)
-
+            summary, parts, daily = self._planning_demand_conn(connection, params, with_stock=with_stock)
+        start = date.fromisoformat(summary["window_start"])
         calendar = [start + timedelta(days=i) for i in range(days)]
+        return summary, parts, daily, calendar, alpha
+
+    def demand_forecast(self, **options):
+        params = self._planning_params("demand-forecast", options)
+        horizon = params["horizon"] = self._analysis_limit(params["horizon"], "horizon", 90)
+        summary, parts, daily, calendar, alpha = self._ses_inputs(params, with_stock=False)
+        days, minimum = params["days"], params["min_history"]
         rows, excluded = [], []
         count = 0
-        location = params["location_id"]
         with localcontext() as ctx:
             # 每步最多增加两位小数。保留未舍入的水平值，预测总量只在最后取整。
             ctx.prec = 40 + 2 * days
             total_forecast = Decimal(0)
             for pid, part in parts.items():
-                buckets = daily.get(pid) if location is None else local.get((pid, location))
+                buckets = daily.get(pid)
                 total = sum(buckets.values()) if buckets else 0
                 if not total:
                     excluded.append({"product_id": pid, "code": part["code"], "reason": "NO_OUTBOUND"})
@@ -6037,11 +6113,130 @@ class WarehouseStore:
                 rows.append(row)
             rows.sort(key=lambda r: (r["forecast_total"] is None, -Decimal(str(r["forecast_total"] or 0)),
                                      r["code"], r["product_id"]))
-            summary = {"as_of": today.isoformat(), "window_start": start.isoformat(), "window_end": today.isoformat(),
-                       "params": params, "product_count": len(rows), "ok_count": count,
-                       "insufficient_count": len(rows) - count, "excluded_count": len(excluded),
-                       "total_forecast_units": self._forecast_number(total_forecast), "warnings": warnings}
+            summary.update(product_count=len(rows), ok_count=count, insufficient_count=len(rows) - count,
+                           excluded_count=len(excluded), total_forecast_units=self._forecast_number(total_forecast))
         return {"summary": summary, "rows": rows, "excluded": excluded}
+
+    @classmethod
+    def _risk_units(cls, level, stock, params):
+        # 先把日预测四舍五入到百分之一件。所有向上取整和覆盖天数均使用整数除法。
+        hundredths = int((level * 100).to_integral_value(rounding=ROUND_HALF_UP))
+        forecast = cls._forecast_number(level)
+        lead, safety = params["lead_days"], params["safety_days"]
+        reorder = cls._cover_quantity(hundredths, 100, lead + safety)
+        target = cls._cover_quantity(hundredths, 100, lead + params["review_days"] + safety)
+        covered = stock * 100 // hundredths if hundredths else None
+        if stock <= 0:
+            status = "out_of_stock"
+        elif covered is not None and covered <= lead:
+            status = "critical"
+        elif stock < reorder:
+            status = "warning"
+        else:
+            status = "ok"
+        return {"level": forecast, "forecast_daily": forecast,
+                "safety_stock_units": cls._cover_quantity(hundredths, 100, safety),
+                "reorder_point_units": reorder, "target_units": target,
+                "suggested_order_units": max(0, target - stock), "days_covered": covered,
+                "status": status, "reason": None}
+
+    def stockout_risk(self, **options):
+        params = self._planning_params("stockout-risk", options)
+        for field, minimum, maximum in (("lead_days", 1, 180), ("review_days", 1, 90), ("safety_days", 0, 60)):
+            params[field] = self._analysis_limit(params[field], field, maximum, minimum)
+        summary, parts, daily, calendar, alpha = self._ses_inputs(params, with_stock=True)
+        rows, excluded = [], []
+        counts = dict.fromkeys(RISK_STATUSES, 0)
+        with localcontext() as ctx:
+            ctx.prec = 40 + 2 * params["days"]
+            for pid, part in parts.items():
+                buckets = daily.get(pid)
+                if not buckets or not sum(buckets.values()):
+                    excluded.append({"product_id": pid, "code": part["code"], "reason": "NO_OUTBOUND"})
+                    continue
+                row = {"product_id": pid, "code": part["code"], "name": part["name"],
+                       "unit": part["unit"], "stock": part["stock"]}
+                if len(buckets) < params["min_history"] or len(calendar) < 2:
+                    row.update(level=None, forecast_daily=None, safety_stock_units=None, reorder_point_units=None,
+                               target_units=None, suggested_order_units=0, days_covered=None,
+                               status="insufficient_history", reason="INSUFFICIENT_HISTORY")
+                else:
+                    level = self._ses_backtest([buckets[d] for d in calendar], alpha)["level"]
+                    row.update(self._risk_units(level, part["stock"], params))
+                counts[row["status"]] += 1
+                rows.append(row)
+        rows.sort(key=lambda r: (RISK_STATUSES.index(r["status"]), -r["suggested_order_units"],
+                                 r["code"], r["product_id"]))
+        summary.update(product_count=len(rows), status_counts=counts,
+                       total_suggested_units=sum(r["suggested_order_units"] for r in rows),
+                       total_safety_units=sum(r["safety_stock_units"] or 0 for r in rows),
+                       total_reorder_point_units=sum(r["reorder_point_units"] or 0 for r in rows))
+        return {"summary": summary, "rows": rows, "excluded": excluded}
+
+    @staticmethod
+    def _share_pct(value, total):
+        # 以万分之一为单位做整数四舍五入，避免大整数除法在半分界点丢失精度。
+        if not total:
+            return 0.0
+        units, remainder = divmod(value * 10000, total)
+        return (units + (2 * remainder >= total)) / 100
+
+    def supplier_scorecard(self, **options):
+        params = self._planning_params("supplier-scorecard", options)
+        params["days"] = self._analysis_limit(params["days"], "days", 365, 14)
+        params["min_sku"] = self._analysis_limit(params["min_sku"], "min_sku", 1000)
+        if params["top_n"] is not None:
+            params["top_n"] = self._analysis_limit(params["top_n"], "top_n", 200)
+        with self._planning_snapshot(params) as connection:
+            summary, parts, daily = self._planning_demand_conn(connection, params, with_stock=True)
+            # 出库窗口不限制收货历史，最近入库不能晚于本次快照。
+            last_inbound = dict(connection.execute(f"""
+                SELECT m.part_id, MAX(business_day(m.created_at)) FROM movements m
+                WHERE m.kind='inbound' AND {VALID_MOVEMENT_SQL} AND business_day(m.created_at)<=?
+                GROUP BY m.part_id""", (summary["as_of"],)))
+
+        groups = {}
+        with localcontext() as ctx:
+            # 数量可超过 64 位，保留整项乘积后再按既有估值规则舍入到分。
+            ctx.prec = 64
+            for pid, part in parts.items():
+                supplier = (part["supplier"] or "").strip() or "未设置"
+                row = groups.setdefault(supplier, {
+                    "supplier": supplier, "sku_count": 0, "stock_sku_count": 0, "stock_qty": 0,
+                    "stock_value_cents": 0, "missing_cost_sku_count": 0, "outbound_qty": 0,
+                    "outbound_sku_count": 0, "no_outbound_sku_count": 0, "stockout_sku_count": 0,
+                    "last_inbound_date": None})
+                stock = part["stock"]
+                outbound = sum(daily[pid].values()) if pid in daily else 0
+                cost = self._part_cost(part)
+                row["sku_count"] += 1
+                row["stock_sku_count"] += stock > 0
+                row["stock_qty"] += stock
+                if not math.isfinite(cost) or cost <= 0:
+                    row["missing_cost_sku_count"] += 1
+                else:
+                    row["stock_value_cents"] += self._amount_cents(part, stock)
+                row["outbound_qty"] += outbound
+                row["outbound_sku_count"] += outbound > 0
+                row["no_outbound_sku_count"] += stock > 0 and outbound == 0
+                row["stockout_sku_count"] += stock <= 0
+                if pid in last_inbound and last_inbound[pid] > (row["last_inbound_date"] or ""):
+                    row["last_inbound_date"] = last_inbound[pid]
+
+        # 总计和占比始终相对于全部在用零件，展示条件不改变分母。
+        total_value = sum(r["stock_value_cents"] for r in groups.values())
+        rows = [r for r in groups.values() if r["sku_count"] >= params["min_sku"]]
+        rows.sort(key=lambda r: (-r["stock_value_cents"], -r["sku_count"], r["supplier"]))
+        visible = rows[:params["top_n"]]
+        for row in visible:
+            row["sku_share_pct"] = self._share_pct(row["sku_count"], len(parts))
+            row["value_share_pct"] = self._share_pct(row["stock_value_cents"], total_value)
+        summary.update(supplier_count=len(rows), total_sku_count=len(parts),
+                       total_stock_qty=sum(r["stock_qty"] for r in groups.values()),
+                       total_stock_value_cents=total_value,
+                       total_outbound_qty=sum(r["outbound_qty"] for r in groups.values()),
+                       truncated=len(visible) < len(rows))
+        return {"summary": summary, "rows": visible}
 
     @staticmethod
     def _last_counts_conn(connection, params, as_of):
@@ -6138,9 +6333,16 @@ class WarehouseStore:
                    "by_class_overdue": overdue, "warnings": warnings}
         return {"summary": summary, "rows": rows, "schedule": [schedule[key] for key in sorted(schedule)]}
 
+    def planning_report(self, kind):
+        return {"demand-forecast": self.demand_forecast, "cycle-count-plan": self.cycle_count_plan,
+                "stockout-risk": self.stockout_risk, "supplier-scorecard": self.supplier_scorecard}[kind]
+
     def export_planning_csv(self, kind, **parameters):
-        report = {"demand-forecast": self.demand_forecast, "cycle-count-plan": self.cycle_count_plan}[kind]
-        return self._analysis_csv(report(**parameters)["rows"], [(key, key) for key in PLANNING_COLUMNS[kind]])
+        report = self.planning_report(kind)
+        # 只有计算得到的预测指标可能以带符号的十进制文本返回。
+        metrics = {"level", "forecast_daily", "forecast_total", "avg_daily", "mae", "rmse", "mape_pct", "bias"}
+        return self._analysis_csv(report(**parameters)["rows"], [(key, key) for key in PLANNING_COLUMNS[kind]],
+                                  numeric_text=metrics)
 
     def count_variance_report(self, from_date="", to_date="", location_id="", part_id=""):
         start, end = self._as_date(from_date, 'from'), self._as_date(to_date, 'to')
@@ -6191,12 +6393,17 @@ class WarehouseStore:
             return {'from': start, 'to': end, 'items': details, 'by_part': by_part, 'totals': summarize(details), 'uncounted_lines': uncounted,
                 'formula': '理论数量沿用盘点创建时完整库存维度book_quantity快照，不以当前库存重算；业务日期为快照时间的东八区日期，起止含当日。所有单据状态保留并标明，未录入实盘的行单列且不进入准确率。差异=实盘-理论；理论0差异率null；准确率=零差异明细/已盘明细。金额只取盘点已保存成本与过账金额，不用当前均价追溯估值，缺失金额null且缺口单列。'}
 
-    def _analysis_csv(self, items, columns):
+    def _analysis_csv(self, items, columns, *, numeric_text=()):
+        def cell(key, value):
+            if key in numeric_text and isinstance(value, str) and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", value):
+                return value
+            return self._csv_safe_cell(value)
+
         output = io.StringIO()
         writer = csv.writer(output, lineterminator='\r\n')
         writer.writerow([label for _, label in columns])
         for item in items:
-            writer.writerow(self._csv_safe_cell(item.get(key)) for key, _ in columns)
+            writer.writerow(cell(key, item.get(key)) for key, _ in columns)
         return output.getvalue()
 
     def export_count_variance_csv(self, from_date="", to_date="", location_id="", part_id=""):
@@ -6376,7 +6583,7 @@ class WarehouseHandler(BaseHTTPRequestHandler):
             }
             if path in PLANNING_PATHS:
                 kind = path.rsplit("/", 1)[1].removesuffix(".csv")
-                report = self.store.demand_forecast if kind == "demand-forecast" else self.store.cycle_count_plan
+                report = self.store.planning_report(kind)
                 if path.endswith(".csv"):
                     report = lambda **p: self.store.export_planning_csv(kind, **p)
                 analysis_routes[path] = (report, PLANNING_DEFAULTS[kind])

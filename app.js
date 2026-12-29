@@ -41,6 +41,10 @@ const state = {
   forecastQuery: null,
   cyclePlanRequestId: 0,
   cyclePlanQuery: null,
+  stockoutRequestId: 0,
+  stockoutQuery: null,
+  scorecardRequestId: 0,
+  scorecardQuery: null,
   lastAnalysisQueries: {},
   analysisReloadId: 0,
   fefoRequestId: 0,
@@ -525,6 +529,12 @@ async function loadStockFlow(savedQuery = null) {
 }
 
 const V510_ANALYSIS = {
+  stockout: {path: 'stockout-risk', optional: ['location_id'], fields: {
+    days: '#stockout-days', alpha: '#stockout-alpha', min_history: '#stockout-min',
+    lead_days: '#stockout-lead', review_days: '#stockout-review', safety_days: '#stockout-safety',
+    location_id: '#stockout-location'}},
+  scorecard: {path: 'supplier-scorecard', optional: ['top_n'], fields: {
+    days: '#scorecard-days', top_n: '#scorecard-top', min_sku: '#scorecard-min'}},
   forecast: {path: 'demand-forecast', optional: ['location_id'], fields: {
     days: '#forecast-days', horizon: '#forecast-horizon', alpha: '#forecast-alpha',
     min_history: '#forecast-min', location_id: '#forecast-location'}},
@@ -548,7 +558,7 @@ function clearV510Analysis(kind) {
 }
 
 function renderV510Analysis(kind, report) {
-  if (kind === 'forecast' || kind === 'cyclePlan') return renderPlanning(kind, report);
+  if (['forecast', 'cyclePlan', 'stockout', 'scorecard'].includes(kind)) return renderPlanning(kind, report);
   if (kind === 'replenishment' || kind === 'transferAdvice') return renderV512Analysis(kind, report);
   if (kind === 'variance' || kind === 'provision') return renderV511Analysis(kind, report);
   const missing = value => value === null ? '未知' : number(value);
@@ -1015,6 +1025,7 @@ async function downloadFile(path, fallbackName) {
     'location-utilization.csv': 'utilizationRequestId', 'aging.csv': 'agingRequestId', 'loans-outstanding.csv': 'outstandingRequestId',
     'count-variance.csv': 'varianceRequestId', 'inventory-provision.csv': 'provisionRequestId',
     'replenishment.csv': 'replenishmentRequestId', 'transfer-suggestions.csv': 'transferAdviceRequestId',
+    'stockout-risk.csv': 'stockoutRequestId', 'supplier-scorecard.csv': 'scorecardRequestId',
     'demand-forecast.csv': 'forecastRequestId', 'cycle-count-plan.csv': 'cyclePlanRequestId'}[fallbackName];
   const snapshot = [state.version, state.epoch, owner ? state[owner] : ''].join('|');
   const current = () => state.downloadRequestIds[fallbackName] === id && snapshot ===
@@ -1594,7 +1605,10 @@ function renderV511Analysis(kind, report) {
 }
 
 function renderV512Analysis(kind, report) {
-  const warnings = (report.warnings || []).length ? '<p class="capacity-risk">数据异常：' + esc(report.warnings.map(item => item.kind).join('、')) + '</p>' : '';
+  const notices = (report.warnings || []).map(item => item.kind === 'insufficient_capacity'
+    ? '目标库位 ' + item.location + ' 容量不足，零件 ID ' + item.part_id + ' 仍缺 ' + number(item.unmet_qty) + ' 件'
+    : item.kind);
+  const warnings = notices.length ? '<p class="capacity-risk">数据提示：' + esc(notices.join('、')) + '</p>' : '';
   if (kind === 'replenishment') {
     const labels = {stockout_risk: '缺货风险', below_rop: '低于再订货点', ok: '正常'};
     const rows = report.rows.map(item => '<tr class="' + (item.status === 'ok' ? 'advice-ok' : 'capacity-risk') + '"><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + number(item.stock) + '</td><td>' + number(item.avg_daily) + '<small>σ ' + number(item.sigma) + '</small></td><td>' + number(item.safety_stock) + '</td><td>' + number(item.rop) + '</td><td>' + (item.eoq === null ? '无法估算' : number(item.eoq)) + '<small>' + esc(item.eoq_reason || '') + '</small></td><td>' + number(item.suggested_qty) + '</td><td>' + esc(labels[item.status] || item.status) + '</td></tr>');
@@ -1609,12 +1623,72 @@ function planningCards(entries) {
     `<div>${esc(label)}<strong>${esc(value)}</strong></div>`).join('') + '</div>';
 }
 
+function planningMetric(value) {
+  return value == null ? '—' : esc(typeof value === 'number' ? value.toFixed(2) : value);
+}
+
+function planningExcluded(excluded) {
+  return excluded.length ? `<details><summary>无出库的零件（${esc(number(excluded.length))}）</summary>
+    <p class="muted">${esc(excluded.map(p => p.code).join('、'))}</p></details>` : '';
+}
+
+function renderStockout({summary, rows, excluded}, warnings) {
+  const counts = summary.status_counts;
+  const labels = {out_of_stock: '已缺货', critical: '紧急', warning: '预警', ok: '正常', insufficient_history: '历史不足'};
+  const cards = planningCards([['已缺货', counts.out_of_stock], ['紧急', counts.critical], ['预警', counts.warning],
+    ['正常', counts.ok], ['历史不足', counts.insufficient_history], ['建议订货合计', number(summary.total_suggested_units)]]);
+  const qty = value => value == null ? '—' : esc(number(value));
+  const detail = rows.map(item => {
+    const urgent = ['out_of_stock', 'critical'].includes(item.status);
+    const tone = urgent ? 'low' : item.status === 'ok' ? 'ok' : 'orange';
+    const highlight = urgent ? 'capacity-risk' : item.status === 'warning' ? 'reorder-warning' : '';
+    return `<tr class="${highlight}">
+      <td>${esc(item.code)}<small>${esc(item.name)} · ${esc(item.unit)}</small></td>
+      <td><span class="badge ${tone}">${esc(labels[item.status] || item.status)}</span></td>
+      <td>${qty(item.stock)}</td><td>${planningMetric(item.forecast_daily)}</td><td>${qty(item.days_covered)}</td>
+      <td>${qty(item.safety_stock_units)}</td><td>${qty(item.reorder_point_units)}</td>
+      <td>${qty(item.target_units)}</td><td><b>${qty(item.suggested_order_units)}</b></td>
+    </tr>`;
+  });
+  return `<p class="muted">出库窗口 ${esc(summary.window_start)} 至 ${esc(summary.window_end)} · 零件 ${qty(summary.product_count)}
+    · 安全库存合计 ${qty(summary.total_safety_units)} · 再订货点合计 ${qty(summary.total_reorder_point_units)}</p>` +
+    cards + warnings + (detail.length ? batchTable('缺货风险',
+      ['零件','状态','可用量','每日预测','覆盖天数','安全库存','再订货点','目标库存','建议订货量'], detail)
+      : '<div class="empty-state">窗口内暂无出库需求</div>') + planningExcluded(excluded);
+}
+
+function renderScorecard({summary, rows}, warnings) {
+  const amount = cents => {
+    const value = BigInt(cents);
+    return '¥' + (value / 100n).toLocaleString('zh-CN') + '.' + String(value % 100n).padStart(2, '0');
+  };
+  const cards = planningCards([['符合条件的供应商', summary.supplier_count], ['全部 SKU', number(summary.total_sku_count)],
+    ['可用库存总量', number(summary.total_stock_qty)], ['库存总金额', amount(summary.total_stock_value_cents)],
+    ['出库总量', number(summary.total_outbound_qty)]]);
+  const qty = value => esc(number(value));
+  const detail = rows.map(item => `<tr>
+    <td>${esc(item.supplier)}</td><td>${qty(item.sku_count)}<small>${planningMetric(item.sku_share_pct)}%</small></td>
+    <td>${qty(item.stock_sku_count)}</td>
+    <td>${item.stockout_sku_count ? '<span class="badge low">' + qty(item.stockout_sku_count) + '</span>' : '0'}</td>
+    <td>${qty(item.stock_qty)}</td><td>${esc(amount(item.stock_value_cents))}<small>${planningMetric(item.value_share_pct)}%</small></td>
+    <td>${qty(item.missing_cost_sku_count)}</td><td>${qty(item.outbound_qty)}</td>
+    <td>${qty(item.outbound_sku_count)}</td><td>${qty(item.no_outbound_sku_count)}</td>
+    <td>${esc(item.last_inbound_date || '—')}</td></tr>`);
+  return `<p class="muted">出库窗口 ${esc(summary.window_start)} 至 ${esc(summary.window_end)}
+    · ${summary.truncated ? '仅显示前 ' + qty(rows.length) + ' 家' : '显示全部符合条件的供应商'}</p>` +
+    cards + warnings + (detail.length ? batchTable('供应商绩效',
+      ['供应商','SKU / 占比','在库 SKU','缺货 SKU','可用量','库存金额 / 占比','缺成本 SKU','出库量','出库 SKU','有库存无出库 SKU','最近入库'], detail)
+      : '<div class="empty-state">暂无符合条件的供应商</div>');
+}
+
 function renderPlanning(kind, report) {
   const {summary, rows} = report;
   const warnings = summary.warnings.length
     ? '<p class="capacity-risk">数据提示：' + esc([...new Set(summary.warnings.map(w => w.kind))].join('、')) + '</p>' : '';
+  if (kind === 'stockout') return renderStockout(report, warnings);
+  if (kind === 'scorecard') return renderScorecard(report, warnings);
   if (kind === 'forecast') {
-    const metric = value => value == null ? '—' : esc(typeof value === 'number' ? value.toFixed(2) : value);
+    const metric = planningMetric;
     const cards = planningCards([['可预测零件', summary.ok_count], ['历史不足', summary.insufficient_count],
       ['无出库', summary.excluded_count], [`未来 ${summary.params.horizon} 天预测合计`, summary.total_forecast_units]]);
     const detail = rows.map(item => {
@@ -1629,8 +1703,7 @@ function renderPlanning(kind, report) {
         <td>${metric(item.mape_pct)}${item.mape_pct == null ? '' : '%'}</td><td>${metric(item.bias)}</td>
       </tr>`;
     });
-    const excluded = report.excluded.length ? `<details><summary>无出库的零件（${number(summary.excluded_count)}）</summary>
-      <p class="muted">${esc(report.excluded.map(p => p.code).join('、'))}</p></details>` : '';
+    const excluded = planningExcluded(report.excluded);
     return `<p class="muted">历史窗口 ${esc(summary.window_start)} 至 ${esc(summary.window_end)}</p>` + cards + warnings +
       (detail.length ? batchTable('需求预测与回测', ['零件','状态','出库日 / 历史日','出库量','每日预测','预测总量','MAE','RMSE','MAPE','偏差'], detail) +
         '<p class="muted">MAE 为平均绝对误差，RMSE 为均方根误差。MAPE 只计算有出库的日期。偏差为正表示预测偏低。</p>'
