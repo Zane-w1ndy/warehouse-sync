@@ -195,3 +195,5 @@
 .analysis-panel .report-filter { flex-wrap: wrap; margin-bottom: 14px; }
 .analysis-panel small { display: block; overflow-wrap: anywhere; }
 .analysis-panel tr.capacity-risk { background: rgba(200, 79, 89, .08); }
+.analysis-effective { overflow-wrap: anywhere; }
+.advice-ok { color: var(--text); }

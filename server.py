@@ -18,6 +18,7 @@ import hmac
 import io
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import re
@@ -45,7 +46,7 @@ import external_db
 from external_db import AppError, EXTERNAL_FIELDS, FIELD_LABELS
 
 
-APP_VERSION = "5.11.0"
+APP_VERSION = "5.12.0"
 BUSINESS_TZ = timezone(timedelta(hours=8))
 MAX_STOCK_QUANTITY = 1000000000
 SCHEMA_VERSION = 5
@@ -144,7 +145,9 @@ STOCK_ANALYSIS_PATHS = {"/api/analytics/slow-moving", "/api/export/slow-moving.c
                         "/api/analytics/aging", "/api/export/aging.csv",
                         "/api/analytics/loans-outstanding", "/api/export/loans-outstanding.csv",
                         "/api/analytics/count-variance", "/api/export/count-variance.csv",
-                        "/api/analytics/inventory-provision", "/api/export/inventory-provision.csv"}
+                        "/api/analytics/inventory-provision", "/api/export/inventory-provision.csv",
+                        "/api/analytics/replenishment", "/api/export/replenishment.csv",
+                        "/api/analytics/transfer-suggestions", "/api/export/transfer-suggestions.csv"}
 EXPIRY_BUCKETS = ("expired", "d0_30", "d31_60", "d61_90", "ok")
 EXPIRY_FORMULA = (
     "剩余天数 = 效期 − 基准日。只统计当前可用状态且效期有效的库存明细。"
@@ -185,7 +188,7 @@ def business_date(value: Any) -> date | None:
             return date.fromisoformat(text)
         stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
         return stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).astimezone(BUSINESS_TZ).date()
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -1062,6 +1065,7 @@ class WarehouseStore:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_movements_business_date ON movements(date(created_at,'+8 hours'),part_id,id)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_audit_part_origin ON audit_logs(entity_type,action,entity_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_count_business_date ON count_sheets(date(snapshot_at,'+8 hours'),id)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_outbound_analysis ON movements(kind,date(created_at,'+8 hours'),id)")
             connection.execute(
                 "INSERT INTO schema_version(id, version, updated_at) VALUES(1, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET version=excluded.version, updated_at=excluded.updated_at",
@@ -2041,7 +2045,7 @@ class WarehouseStore:
             merged_cost = self._weighted_unit_cost(old_q, existing["unit_cost"], new_q, unit_cost, fallback_cost)
             # 合并时按数量加权单价，保留原行 id，保证合并前后 quantity*unit_cost 总价值守恒
             layers = dict(self._receipt_layers(existing))
-            stamp = received_at or now
+            stamp = now if received_at is None else received_at
             layers[stamp] = layers.get(stamp, 0) + new_q
             ordered = sorted(layers.items())
             connection.execute(
@@ -2052,7 +2056,7 @@ class WarehouseStore:
             insert_cost = unit_cost if unit_cost is not None else fallback_cost
             connection.execute("""INSERT INTO stock_items(part_id,location_id,batch,serial_no,expiry_date,status,quantity,updated_at,received_at,unit_cost)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (part_id, location_id, b, s, e, status, quantity, now, received_at or now, insert_cost),
+                (part_id, location_id, b, s, e, status, quantity, now, now if received_at is None else received_at, insert_cost),
             )
         return connection.execute(
             "SELECT * FROM stock_items WHERE part_id=? AND location_id=? AND batch=? AND serial_no=? AND expiry_date=? AND status=?",
@@ -2382,11 +2386,12 @@ class WarehouseStore:
         if quantity >= 2**63:
             raise ConflictError("历史零件库存合计超出 int64，当前仅可只读核对，需先修复原始明细")
 
-    def _exact_parts_conn(self, connection: sqlite3.Connection, rows) -> list[dict[str, Any]]:
+    @classmethod
+    def _exact_parts_conn(cls, connection: sqlite3.Connection, rows) -> list[dict[str, Any]]:
         parts = [dict(row) for row in rows]
         available = {r[0]: int(r[1]) for r in connection.execute(
-            "SELECT part_id,SUM(quantity) FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?) GROUP BY part_id", (self._today(),))}
-        physical = self._physical_totals_conn(connection)
+            "SELECT part_id,SUM(quantity) FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?) GROUP BY part_id", (cls._today(),))}
+        physical = cls._physical_totals_conn(connection)
         for part in parts:
             part["stock"] = available.get(part["id"], 0)
             part["inventory_read_only"] = physical.get(part["id"], 0) >= 2**63
@@ -2417,18 +2422,6 @@ class WarehouseStore:
 
     def _summary_with_conn(self, connection: sqlite3.Connection) -> dict[str, Any]:
         self._sync_all_stock_conn(connection)
-        totals = connection.execute(
-            """
-            SELECT COUNT(*) AS part_count, COALESCE(SUM(stock), 0) AS total_stock,
-                   COALESCE(SUM(loss), 0) AS total_loss,
-                   COALESCE(SUM(stock * avg_cost), 0) AS total_value,
-                   COALESCE(SUM(CASE WHEN stock < min_stock THEN 1 ELSE 0 END), 0) AS low_count
-            FROM parts WHERE active=1
-            """
-        ).fetchone()
-        warehouses = [dict(row) for row in connection.execute(
-            "SELECT warehouse, SUM(stock) AS stock FROM parts WHERE active=1 GROUP BY warehouse ORDER BY stock DESC"
-        ).fetchall()]
         loss_reasons = [dict(row) for row in connection.execute(
             """SELECT COALESCE(NULLIF(loss_reason, ''), '未分类') AS reason, SUM(loss) AS quantity
                FROM parts WHERE active=1 GROUP BY reason ORDER BY quantity DESC LIMIT 5"""
@@ -2442,9 +2435,9 @@ class WarehouseStore:
             exact_warehouses[part["warehouse"]] += part["stock"]
         return {
             "inventory_exceptions": [{"part_id": p["id"], "quantity": p["physical_quantity"], "status": p["stock_exception"], "read_only": True} for p in exact_parts if p["inventory_read_only"]],
-            "part_count": totals["part_count"],
+            "part_count": len(exact_parts),
             "total_stock": sum(p["stock"] for p in exact_parts),
-            "total_loss": totals["total_loss"],
+            "total_loss": sum(p['loss'] for p in exact_parts),
             "total_value": self._money4(sum((Decimal(p["stock"]) * Decimal(str(p["avg_cost"] or 0)) for p in exact_parts), Decimal(0))),
             "low_count": sum(p["stock"] < p["min_stock"] for p in exact_parts),
             "warehouses": [{"warehouse": k, "stock": v} for k, v in sorted(exact_warehouses.items(), key=lambda kv: (-kv[1], kv[0]))],
@@ -3111,8 +3104,9 @@ class WarehouseStore:
             self._refresh_expired_conn(connection)
             self._sync_all_stock_conn(connection)
             low = []
-            for row in connection.execute("SELECT * FROM parts WHERE active=1 AND stock<min_stock ORDER BY stock ASC, id").fetchall():
-                low.append({"part_id": row["id"], "code": row["code"], "name": row["name"], "available": row["stock"], "min_stock": row["min_stock"], "shortage": row["min_stock"] - row["stock"], "unit": row["unit"]})
+            exact_parts = self._exact_parts_conn(connection, connection.execute("SELECT * FROM parts WHERE active=1"))
+            for row in sorted((p for p in exact_parts if p["stock"] < p["min_stock"]), key=lambda p: (p["stock"], p["id"])):
+                low.append({"part_id": row["id"], "code": row["code"], "name": row["name"], "available": row["stock"], "min_stock": row["min_stock"], "shortage": row["min_stock"] - row["stock"], "unit": row["unit"], "stock_exception": row["stock_exception"]})
             limit = (date.fromisoformat(WarehouseStore._today()) + timedelta(days=30)).isoformat()
             expiring_rows = connection.execute(
                 """SELECT s.*,p.code,p.name,l.code AS location_code FROM stock_items s JOIN parts p ON p.id=s.part_id JOIN locations l ON l.id=s.location_id
@@ -3130,13 +3124,14 @@ class WarehouseStore:
                    WHERE s.quantity>0 AND s.unit_cost=0 AND p.avg_cost>0
                    AND (SELECT SUM(t.quantity*(p.avg_cost-t.unit_cost)) FROM stock_items t
                         WHERE t.part_id=p.id AND t.quantity>0)>0.0001 ORDER BY p.id,s.id""")]
-            watches = [dict(row) for row in connection.execute("SELECT p.*,w.created_at AS watched_at FROM watch_list w JOIN parts p ON p.id=w.part_id WHERE p.active=1 ORDER BY w.created_at DESC").fetchall()]
+            watches = self._exact_parts_conn(connection, connection.execute("SELECT p.*,w.created_at AS watched_at FROM watch_list w JOIN parts p ON p.id=w.part_id WHERE p.active=1 ORDER BY w.created_at DESC"))
             overdue_loans = [self._loan_dict(row) for row in self._loan_rows_conn(connection) if self._loan_dict(row)["overdue"]]
             replenishment = self._replenishment_payload(connection, 30, 30)
             return {
                 "low_stock": low, "expiring": expiring, "watch_list": watches,
                 "overdue_loans": overdue_loans, "replenishment": replenishment,
                 "inactive_stock": inactive, "zero_cost_review": review,
+                "inventory_exceptions": [{"part_id": p["id"], "status": p["stock_exception"]} for p in exact_parts if p["stock_exception"]],
                 "count": len(low) + len(expiring) + len(overdue_loans) + len(inactive) + len(review),
             }
 
@@ -3406,7 +3401,7 @@ class WarehouseStore:
                     connection, item["location_id"], "原归还库位已不可用，请选择新库位；库位", by="id")["id"]
                 restored = self._add_stock_item_conn(
                     connection, part["id"], location_id, take, item["batch"] or "", item["serial_no"] or "",
-                    expiry, status, received_at=item["received_at"] or now, unit_cost=item["unit_cost"],
+                    expiry, status, received_at=item["received_at"], unit_cost=item["unit_cost"],
                 )
                 connection.execute("UPDATE loan_items SET returned_quantity=returned_quantity+? WHERE id=?", (take, item["id"]))
                 to_add.append({
@@ -3414,7 +3409,7 @@ class WarehouseStore:
                     "book_unit_cost": item["book_unit_cost"] if item["book_unit_cost"] is not None else item["unit_cost"],
                     "location_id": location_id, "batch": item["batch"] or "", "serial_no": item["serial_no"] or "",
                     "expiry_date": expiry, "status": status, "quantity": take,
-                    "unit_cost": float(item["unit_cost"] or 0), "received_at": item["received_at"] or now,
+                    "unit_cost": float(item["unit_cost"] or 0), "received_at": item["received_at"],
                 })
                 left -= take
             returned_total = int(row["returned_quantity"] or 0) + quantity
@@ -3636,12 +3631,13 @@ class WarehouseStore:
     # v5.1 补货建议 + 看板（周转率 / 库龄）
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _parts_with_outbound(connection: sqlite3.Connection, start: str) -> list[sqlite3.Row]:
+    @classmethod
+    def _parts_with_outbound(cls, connection: sqlite3.Connection, start: str) -> list[dict[str, Any]]:
         """补货和健康评分共用同一窗口的出库量，保留没有出库或库存为零的在用零件。"""
-        return connection.execute(
+        rows = connection.execute(
             "SELECT p.id, p.code, p.name, p.unit, p.supplier, p.stock, p.min_stock, p.avg_cost, p.unit_price,\n                      COALESCE(o.qty, 0) AS outbound_qty\n               FROM parts p LEFT JOIN (\n                   SELECT part_id, SUM(quantity) AS qty FROM movements\n                   WHERE kind='outbound' AND date(created_at,'+8 hours')>=? GROUP BY part_id\n               ) o ON p.id=o.part_id WHERE p.active=1 ORDER BY p.id", (start,)
         ).fetchall()
+        return cls._exact_parts_conn(connection, rows)
 
     @staticmethod
     def _cover_quantity(outbound: int, days: int, cover_days: int) -> int:
@@ -3709,6 +3705,7 @@ class WarehouseStore:
             cents = cls._amount_cents(part, part["stock"])
             items.append({
                 "id": part["id"], "code": part["code"], "name": part["name"], "quantity": part["stock"],
+                "stock_exception": dict(part).get("stock_exception"),
                 "amount_cents": cents, "amount": cents / 100,
             })
         items.sort(key=lambda item: (-item["amount_cents"], item["code"]))
@@ -3747,9 +3744,9 @@ class WarehouseStore:
         """独立分类只需要当前可用量和成本，无需查询出库流水和入库层。"""
         with self._write_lock, self.connect() as connection:
             self._sync_all_stock_conn(connection)
-            parts = connection.execute(
+            parts = self._exact_parts_conn(connection, connection.execute(
                 "SELECT id, code, name, stock, avg_cost, unit_price FROM parts WHERE active=1"
-            ).fetchall()
+            ))
         return self._abc_analysis(parts)
 
     @classmethod
@@ -3969,7 +3966,7 @@ class WarehouseStore:
         with self.connect() as connection:
             connection.execute("BEGIN")
             current = sum(int(r[0]) for r in connection.execute("SELECT quantity FROM stock_items WHERE quantity>0"))
-            unresolved, historical_delta = 0, 0
+            unresolved, historical_delta, future_quantity = 0, 0, 0
             rows = {}
             for index in range(last_month - months + 1, last_month + 1):
                 year, month = divmod(index, 12)
@@ -3981,11 +3978,15 @@ class WarehouseStore:
                     "net_change": 0, "has_data": False, "period_days": (end - date(year, month + 1, 1)).days + 1,
                     "unknown_kinds": set()}
             for event in self._stock_events_conn(connection):
-                if event["date"] is None or event["delta"] is None or event["date"] > today:
+                if event["date"] is not None and event["date"] > today:
+                    future_quantity += event["quantity"]
+                    event["date"] = today
+                    rows[today.strftime("%Y-%m")]["future_date"] = True
+                if event["date"] is None or event["delta"] is None:
                     unresolved += event["quantity"]
                 if event["date"] is not None and event["date"] <= today:
                     historical_delta += event["delta"] or 0
-                if event["date"] is None or event["date"] > today:
+                if event["date"] is None:
                     continue
                 row = rows.get(event["date"].strftime("%Y-%m"))
                 if row is None:
@@ -4017,7 +4018,9 @@ class WarehouseStore:
                 row["average_inventory"] = average
                 row["turnover_days"] = round(average * row["period_days"] / row["outbound_quantity"], 4) if average is not None and average > 0 and row["outbound_quantity"] else None
                 row["unknown_kinds"] = sorted(row["unknown_kinds"])
+                row.setdefault("future_date", False)
             return {"as_of": today.isoformat(), "months": months, "current_quantity": current,
+                "future_date": bool(future_quantity), "future_quantity": future_quantity,
                 "history_complete": complete, "unresolved_quantity": unresolved, "opening_residual": residual,
                 "formula": "期末从当前全部状态实物按月净变化反推；净变化=入库-出库+其他净变化；月均=(期初+期末)/2；周转天数=月均/出库×当月已过天数，缺失历史或零分母为null。",
                 "items": list(rows.values())}
@@ -4034,23 +4037,19 @@ class WarehouseStore:
             raise AppError("buckets 必须严格递增")
         return limits
 
-    def aging(self, buckets="30,60,90", location_id="", part_id="", group_by="part"):
+    def aging(self, buckets="30,60,90", location_id="", part_id="", group_by="part", as_of=None):
         limits = self._aging_buckets(buckets)
         if group_by not in {'part', 'location'}:
             raise AppError('group_by 必须为 part 或 location')
-        today = date.fromisoformat(self._today())
+        today = date.fromisoformat(self._report_date(as_of))
         labels = [f'{lo}-{hi}' for lo, hi in zip([0] + [n + 1 for n in limits], limits)] + [f'{limits[-1]}+']
         with self.connect() as connection:
             connection.execute('BEGIN')
             location_id, part_id = self._analysis_filters_conn(connection, location_id, part_id)
             sql = '''SELECT s.*,p.code,p.name,p.unit,l.code AS location_code FROM stock_items s
                 JOIN parts p ON p.id=s.part_id JOIN locations l ON l.id=s.location_id WHERE s.quantity>0'''
-            params = []
-            for field, value in (('location_id', location_id), ('part_id', part_id)):
-                if value is not None:
-                    sql += f' AND s.{field}=?'
-                    params.append(value)
-            rows = connection.execute(sql + ' ORDER BY s.part_id,s.location_id,s.batch,s.id', params).fetchall()
+            # 尾差先按全库稳定顺序归属，再筛选，独立查询仍可按整数金额对账。
+            rows = connection.execute(sql + ' ORDER BY s.part_id,s.location_id,s.batch,s.id').fetchall()
             layers = [(row, self._receipt_layers(row)) for row in rows]
             wanted = {(r['part_id'], r['batch']) for r, ls in layers if any(business_date(stamp) is None for stamp, _ in ls)}
             origins = self._aging_origins_conn(connection, wanted)
@@ -4069,11 +4068,13 @@ class WarehouseStore:
                         'stock_item_id': row['id'], 'layer_index': layer_index, 'quantity': quantity,
                         'received_date': received.isoformat() if received else None, 'basis': basis if received else 'unknown',
                         'age_days': age, 'bucket': labels[index] if index is not None else 'unknown',
-                        'future_received_date': bool(received and received > today), 'unit_cost': cost, 'missing_cost': value is None})
+                        'future_received_date': bool(received and received > today), 'future_date': bool(received and received > today), 'unit_cost': cost, 'missing_cost': value is None})
                     raw_amounts.append(value)
             for item, units in zip(details, self._allocate_money(raw_amounts)):
                 item['amount_units'] = units
                 item['amount'] = units / 10000 if units is not None else None
+            details = [i for i in details if (location_id is None or i['location_id'] == location_id)
+                       and (part_id is None or i['part_id'] == part_id)]
             def summarize(entries, identity):
                 qty = sum(i['quantity'] for i in entries)
                 known = sum(i['quantity'] for i in entries if i['age_days'] is not None)
@@ -4240,9 +4241,7 @@ class WarehouseStore:
             cost_map = {row["kind"]: Decimal(str(row["amount"] or 0)) for row in cost_rows}
             outbound_cost = cost_map.get("outbound", Decimal(0)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
             inbound_cost = cost_map.get("inbound", Decimal(0)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-            closing_value = Decimal(str(connection.execute(
-                "SELECT COALESCE(SUM(stock * avg_cost), 0) FROM parts WHERE active=1"
-            ).fetchone()[0] or 0)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+            closing_value = sum((Decimal(p["stock"]) * Decimal(str(p["avg_cost"] or 0)) for p in parts), Decimal(0)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
             # 期初库存成本 = 期末 − 期间入库成本 + 期间出库成本（由流水金额反推，保证用的是真实数据）
             opening_value = max(Decimal(0), closing_value - inbound_cost + outbound_cost).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
             average_value = ((opening_value + closing_value) / Decimal(2)).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
@@ -4323,6 +4322,7 @@ class WarehouseStore:
         abc = self._abc_analysis(parts)
         return {
             "days": days, "as_of": today.isoformat(), "turnover": turnover, "aging": aging,
+            "inventory_exceptions": [{"part_id": p['id'], "status": p['stock_exception']} for p in parts if p['stock_exception']],
             "abc": abc, "inventory_concentration": self._inventory_concentration(abc, locations),
             "health_score": self._health_score(parts, abc["totals"], aged, blocked, days),
         }
@@ -4431,8 +4431,7 @@ class WarehouseStore:
             raise AppError("days 只能是 7、30 或 90")
         start = (date.fromisoformat(WarehouseStore._today()) - timedelta(days=days - 1)).isoformat()
         with self._write_lock, self.connect() as connection:
-            self._refresh_expired_conn(connection)
-            self._sync_all_stock_conn(connection)
+            connection.execute("BEGIN")
             daily_out = {row["day"]: row["quantity"] for row in connection.execute(
                 "SELECT date(created_at,'+8 hours') AS day,SUM(quantity) AS quantity FROM movements WHERE kind='outbound' AND date(created_at,'+8 hours')>=? GROUP BY day", (start,)).fetchall()}
             daily_out = {key: int(value) for key, value in daily_out.items()}
@@ -4452,8 +4451,12 @@ class WarehouseStore:
                 item["turnover_label"] = "正常" if out_qty > 0 else "无周转/呆滞"
 
             top = [dict(row) for row in connection.execute(
-                "SELECT p.id AS part_id,p.code,p.name,COALESCE(SUM(m.quantity),0) AS quantity\n                   FROM movements m JOIN parts p ON p.id=m.part_id WHERE m.kind='outbound' AND date(m.created_at,'+8 hours')>=?\n                   GROUP BY p.id ORDER BY quantity DESC LIMIT 20", (start,)).fetchall()]
-            current_stocks = {p["id"]: p["stock"] for p in self._exact_parts_conn(connection, connection.execute("SELECT * FROM parts"))}
+                "SELECT p.id AS part_id,p.code,p.name,COALESCE(SUM(m.quantity),0) AS quantity\n                   FROM movements m JOIN parts p ON p.id=m.part_id WHERE m.kind='outbound' AND date(m.created_at,'+8 hours')>=?\n                   GROUP BY p.id", (start,)).fetchall()]
+            for item in top:
+                item['quantity'] = int(item['quantity'])
+            top = sorted(top, key=lambda i: (-i['quantity'], i['code'], i['part_id']))[:20]
+            exact_parts = self._exact_parts_conn(connection, connection.execute("SELECT * FROM parts"))
+            current_stocks = {p["id"]: p["stock"] for p in exact_parts}
             first_dates = {r[0]: r[1] for r in connection.execute("SELECT part_id,MIN(received_at) FROM stock_items WHERE status='available' AND received_at<>'' AND quantity>0 GROUP BY part_id")}
             for item in top:
                 current_stock = current_stocks.get(item["part_id"], 0)
@@ -4465,14 +4468,14 @@ class WarehouseStore:
                 day = date.fromisoformat(WarehouseStore._today()) - timedelta(days=days - 1 - offset)
                 key = day.isoformat()
                 daily.append({"date": key, "inbound": int(daily_in.get(key, 0) or 0), "outbound": int(daily_out.get(key, 0) or 0)})
-            parts = [dict(row) for row in connection.execute("SELECT id,code,name,stock,avg_cost FROM parts WHERE active=1 AND stock>0 ORDER BY stock DESC").fetchall()]
+            parts = sorted((p for p in exact_parts if p["active"] and p["stock"] > 0), key=lambda p: (-p["stock"], p["id"]))
             for item in parts:
                 apply_turnover(item, "id", item["stock"])
                 # P1-10：库龄只统计当前在库数量 > 0 的明细
                 first = first_dates.get(item["id"])
                 item["earliest_inbound_at"] = first or ""
                 item["idle"] = part_out.get(int(item["id"]), 0) == 0
-            return {"days": days, "start_date": start, "outbound_top": top, "slow_moving": [p for p in parts if p["idle"]], "aging": parts, "daily": daily, "daily_average_outbound": float(average)}
+            return {"inventory_exceptions": [{"part_id": p["id"], "status": p["stock_exception"]} for p in exact_parts if p["stock_exception"]], "days": days, "start_date": start, "outbound_top": top, "slow_moving": [p for p in parts if p["idle"]], "aging": parts, "daily": daily, "daily_average_outbound": float(average)}
 
     def _count_sheet_dict(self, connection: sqlite3.Connection, sheet_id: int) -> dict[str, Any]:
         sheet = connection.execute("SELECT * FROM count_sheets WHERE id=?", (sheet_id,)).fetchone()
@@ -5667,8 +5670,14 @@ class WarehouseStore:
                         origins[key] = min(origins.get(key, stamp), stamp)
         return origins
 
-    def inventory_provision(self, location_id="", part_id=""):
-        report = self.aging('90,180,365', location_id, part_id)
+    def inventory_provision(self, location_id="", part_id="", as_of=None, model="age_schedule"):
+        if model not in {"age_schedule", "nrv"}:
+            raise AppError("model 必须是 age_schedule 或 nrv")
+        # 所有模型先全局分配，再筛选，比例计提与净值计提各自守恒。
+        with self.connect() as connection:
+            location_id, part_id = self._analysis_filters_conn(connection, location_id, part_id)
+            prices = {r[0]: r[1] for r in connection.execute("SELECT id,unit_price FROM parts")}
+        report = self.aging('90,180,365', as_of=as_of)
         details = sorted(report['details'], key=lambda i: (i['part_id'],i['location_id'],i['batch'],i['stock_item_id'],i['layer_index']))
         raw = []
         for item in details:
@@ -5681,13 +5690,45 @@ class WarehouseStore:
             item['provision_units'] = units
             item['provision_amount'] = units / 10000 if units is not None else None
             item['net_realizable'] = (item['amount_units'] - units) / 10000 if units is not None else None
+            item['age_schedule_amount'] = item['provision_amount']
+            item['age_schedule_units'] = units
+            price = prices.get(item['part_id'])
+            valid_price = price is not None and math.isfinite(price) and price > 0
+            item['reference_price'] = price if valid_price else None
+            item['price_basis'] = 'current_parts_unit_price' if valid_price else 'missing_reference_price'
+            item['reference_price_as_of'] = self._today()
+            item['nrv_reason'] = 'missing_cost' if item['missing_cost'] else 'missing_reference_price' if not valid_price else 'reference_price_without_selling_costs'
+            item['as_of'] = report['as_of']
+        net_raw = [Decimal(str(i['reference_price'])) * i['quantity'] if i['reference_price'] is not None else None for i in details]
+        loss_raw = [max(Decimal(0), (Decimal(str(i['unit_cost'])) - Decimal(str(i['reference_price']))) * i['quantity'])
+                    if i['reference_price'] is not None and not i['missing_cost'] else None for i in details]
+        for item, net, loss in zip(details, self._allocate_money(net_raw), self._allocate_money(loss_raw)):
+            item['nrv_amount_units'], item['nrv_impairment_units'] = net, loss
+            item['nrv_amount'] = net / 10000 if net is not None else None
+            item['nrv_impairment_amount'] = loss / 10000 if loss is not None else None
+            if model == 'nrv':
+                item['provision_units'] = loss
+                item['provision_amount'] = item['nrv_impairment_amount']
+                item['net_realizable'] = item['nrv_amount']
+                item['provision_basis'] = item['nrv_reason']
+        details = [i for i in details if (location_id is None or i['location_id'] == location_id)
+                   and (part_id is None or i['part_id'] == part_id)]
         def total(entries):
             book = sum(i['amount_units'] or 0 for i in entries)
             provision = sum(i['provision_units'] or 0 for i in entries)
             return {'quantity': sum(i['quantity'] for i in entries), 'book_amount': book / 10000,
+                'as_of': report['as_of'], 'model': model, 'estimate_only': model == 'age_schedule',
+                'age_schedule_amount': sum(i['age_schedule_units'] or 0 for i in entries) / 10000,
+                'nrv_amount': sum(i['nrv_amount_units'] or 0 for i in entries) / 10000,
+                'nrv_amount_units': sum(i['nrv_amount_units'] or 0 for i in entries),
+                'nrv_impairment_amount': sum(i['nrv_impairment_units'] or 0 for i in entries) / 10000,
+                'nrv_impairment_units': sum(i['nrv_impairment_units'] or 0 for i in entries),
+                'unpriced_quantity': sum(i['quantity'] for i in entries if i['reference_price'] is None),
+                'unvalued_quantity': sum(i['quantity'] for i in entries if i['nrv_impairment_units'] is None),
+                'nrv_reasons': sorted({i['nrv_reason'] for i in entries}),
                 'book_amount_units': book, 'provision_amount': provision / 10000, 'provision_amount_units': provision,
-                'net_realizable': (book - provision) / 10000,
-                'weighted_provision_rate': float(sum((Decimal(i['amount_units'] or 0) * Decimal(str(i['provision_rate'])) for i in entries), Decimal(0)) / book) if book else None,
+                'net_realizable': (sum(i['nrv_amount_units'] or 0 for i in entries) if model == 'nrv' else book - provision) / 10000,
+                'weighted_provision_rate': (float(Decimal(provision) / book) if model == 'nrv' else float(sum((Decimal(i['amount_units'] or 0) * Decimal(str(i['provision_rate'])) for i in entries), Decimal(0)) / book)) if book else None,
                 'unknown_age_quantity': sum(i['quantity'] for i in entries if i['age_days'] is None),
                 'unknown_age_amount': sum(i['amount_units'] or 0 for i in entries if i['age_days'] is None) / 10000,
                 'missing_cost_quantity': sum(i['quantity'] for i in entries if i['missing_cost'])}
@@ -5696,9 +5737,177 @@ class WarehouseStore:
             groups.setdefault(item['part_id'], []).append(item)
         items = [{**{k: entries[0][k] for k in ('part_id','code','name','unit')}, **total(entries)} for entries in groups.values()]
         items.sort(key=lambda i: (-i['provision_amount_units'],i['part_id']))
-        return {'as_of': report['as_of'], 'items': items, 'details': details, 'totals': total(details),
+        return {'as_of': report['as_of'], 'model': model, 'estimate_only': model == 'age_schedule',
+            'inventory_basis': 'current_snapshot', 'price_basis': 'current_parts_unit_price', 'items': items, 'details': details, 'totals': total(details),
             'rates': [{'min_days': 0, 'max_days': 90, 'rate': 0}, {'min_days': 91, 'max_days': 180, 'rate': .1}, {'min_days': 181, 'max_days': 365, 'rate': .3}, {'min_days': 366, 'max_days': None, 'rate': .5}],
-            'formula': '账面金额复用全部状态实物库龄成本；0-90天0%，91-180天10%，181-365天30%，超过365天50%。未知库龄按0计提且单列；缺成本不计金额；加权比例=已知账面金额加权的名义比例，零分母为null。建议金额按万分之一元累计舍入；净可变现估值=账面-建议计提，仅供管理参考。'}
+            'formula': 'age_schedule 为库龄比例管理估算：0/10/30/50%，未知库龄按0计提；旧净估值字段仅是比例估算余额。nrv 独立使用当前零件参考售价，未扣销售费用，非历史价格快照；减值=max(0,单位成本-参考价)×数量。as_of只决定库龄日期，库存和售价仍是当前快照。缺价、缺成本明细为null，汇总为已知部分并单列原因和数量。金额单位为万分之一元，全局分配尾差后筛选。'}
+
+    @staticmethod
+    def _suggestion_decimal(value, field, maximum=None, two_places=False):
+        try:
+            result = Decimal(str(value))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise AppError(field + " 必须是有限非负数") from exc
+        if isinstance(value, bool) or not result.is_finite() or result < 0 or (maximum is not None and result > maximum):
+            raise AppError(field + " 超出允许范围")
+        if two_places and result * 100 != (result * 100).to_integral_value():
+            raise AppError(field + " 最多两位小数")
+        # JSON 数值回显必须有限；拒绝超出 Python 浮点表示范围的输入。
+        if not math.isfinite(float(result)):
+            raise AppError(field + " 超出有限数范围")
+        return result
+
+    @staticmethod
+    def _ceil_fraction(value):
+        return -(-value.numerator // value.denominator)
+
+    @staticmethod
+    def _ceil_root(value):
+        root = math.isqrt(value.numerator // value.denominator)
+        return root + (root * root * value.denominator < value.numerator)
+
+    @classmethod
+    def _demand_metrics(cls, buckets, days, lead, z):
+        total = sum(buckets.values())
+        average = Fraction(total, days)
+        # 总体标准差，缺失日期隐式补零；用整数二阶矩避免大数相减丢失精度。
+        variance = Fraction(days * sum(q * q for q in buckets.values()) - total * total, days * days)
+        safety = cls._ceil_root(Fraction(z) ** 2 * variance * lead)
+        return {'outbound_qty': total, 'avg_daily': float(average), 'sigma': math.sqrt(variance),
+                'safety_stock': safety, 'rop': cls._ceil_fraction(average * lead) + safety}
+
+    def _demand_snapshot_conn(self, connection, days):
+        today = date.fromisoformat(self._today())
+        start = today - timedelta(days=days - 1)
+        parts = {p['id']: p for p in self._exact_parts_conn(connection, connection.execute('SELECT * FROM parts WHERE active=1 ORDER BY id'))}
+        global_days, local_days, warnings = defaultdict(Counter), defaultdict(Counter), []
+        # 一次读取汇总及库位切片；全局需求仅按流水ID计一次，避免多切片重复。
+        rows = connection.execute("""SELECT m.id,m.part_id,m.quantity,m.created_at,m.location_id,
+            i.id AS item_id,i.location_id AS item_location,i.quantity AS item_quantity FROM movements m
+            LEFT JOIN movement_items i ON i.movement_id=m.id AND i.direction='out'
+            WHERE m.kind='outbound' AND (date(m.created_at,'+8 hours')>=? OR date(m.created_at,'+8 hours') IS NULL)
+            ORDER BY m.id,i.id""", (start.isoformat(),))
+        for movement_id, group in groupby(rows, key=lambda r: r['id']):
+            slices = list(group)
+            first = slices[0]
+            if first['part_id'] not in parts:
+                continue
+            day = business_date(first['created_at'])
+            if day is None:
+                warnings.append({'kind': 'unknown_date', 'movement_id': movement_id})
+                continue
+            if day > today:
+                warnings.append({'kind': 'future_date', 'movement_id': movement_id})
+                day = today
+            if day < start:
+                continue
+            global_days[first['part_id']][day] += int(first['quantity'])
+            if first['item_id'] is None:
+                if first['location_id'] is None:
+                    warnings.append({'kind': 'missing_location', 'movement_id': movement_id})
+                else:
+                    local_days[(first['part_id'], first['location_id'])][day] += int(first['quantity'])
+            else:
+                if sum(int(r['item_quantity']) for r in slices) != first['quantity']:
+                    warnings.append({'kind': 'location_quantity_mismatch', 'movement_id': movement_id})
+                for item in slices:
+                    if item['item_location'] is None:
+                        warnings.append({'kind': 'missing_location', 'movement_id': movement_id})
+                    else:
+                        local_days[(first['part_id'], item['item_location'])][day] += int(item['item_quantity'])
+        stocks = Counter()
+        for row in connection.execute("SELECT part_id,location_id,quantity FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?)", (today.isoformat(),)):
+            stocks[(row['part_id'], row['location_id'])] += int(row['quantity'])
+        locations = {r['id']: dict(r) for r in connection.execute('SELECT id,code,name FROM locations WHERE active=1 ORDER BY id')}
+        for part in parts.values():
+            if part['stock_exception']:
+                warnings.append({'kind': part['stock_exception'], 'part_id': part['id']})
+        return parts, global_days, local_days, stocks, locations, warnings, start.isoformat(), today.isoformat()
+
+    def replenishment_advice(self, days=30, lead_time_days=7, coverage_days=14, service_z=1.65, order_cost=100, holding_rate=.2):
+        days = self._analysis_limit(days, 'days', 365)
+        lead = self._analysis_limit(lead_time_days, 'lead_time_days', 180)
+        coverage = as_int(coverage_days, 'coverage_days', 0)
+        if coverage > 180:
+            raise AppError('coverage_days 不能超过180')
+        z = self._suggestion_decimal(service_z, 'service_z', 4, True)
+        order = self._suggestion_decimal(order_cost, 'order_cost')
+        holding = self._suggestion_decimal(holding_rate, 'holding_rate', 1)
+        params = {'days': days, 'lead_time_days': lead, 'coverage_days': coverage, 'service_z': float(z),
+                  'order_cost': float(order), 'holding_rate': float(holding)}
+        with self.connect() as connection:
+            connection.execute('BEGIN')
+            parts, daily, _, _, _, warnings, start, today = self._demand_snapshot_conn(connection, days)
+            rows = []
+            for part_id, buckets in daily.items():
+                p = parts[part_id]
+                metrics = self._demand_metrics(buckets, days, lead, z)
+                cost = p['avg_cost']
+                reason = 'missing_unit_cost' if cost is None or not math.isfinite(cost) or cost <= 0 else 'zero_holding_rate' if not holding else None
+                annual = Fraction(metrics['outbound_qty'] * 365, days)
+                eoq = None if reason else self._ceil_root(2 * annual * Fraction(order) / (Fraction(str(cost)) * Fraction(holding)))
+                stock, rop = p['stock'], metrics['rop']
+                rows.append({**{k: p[k] for k in ('code','name','unit','supplier','stock_exception')}, 'part_id': part_id,
+                    **metrics, 'stock': stock, 'unit_cost': cost, 'annual_demand': float(annual), 'eoq': eoq, 'eoq_reason': reason,
+                    'coverage_qty': self._cover_quantity(metrics['outbound_qty'], days, coverage),
+                    'suggested_qty': max(0, rop + (eoq or 0) - stock),
+                    'suggestion_basis': 'rop_only' if eoq is None else 'rop_plus_eoq',
+                    'status': 'stockout_risk' if stock <= 0 else 'below_rop' if stock < rop else 'ok'})
+            rows.sort(key=lambda r: ({'stockout_risk': 0, 'below_rop': 1, 'ok': 2}[r['status']], -r['suggested_qty'], r['code'], r['part_id']))
+            return {'as_of': today, 'start_date': start, 'rows': rows, 'items': rows, 'warnings': warnings,
+                'summary': {'part_count': len(rows), 'stockout_risk_count': sum(r['status']=='stockout_risk' for r in rows),
+                            'below_rop_count': sum(r['status']=='below_rop' for r in rows), 'parameters': params},
+                'formula': '缺失日补0，总体标准差；安全库存=ceil(z×sigma×sqrt(提前期))，ROP=ceil(日均×提前期+安全库存)。EOQ使用当前移动加权成本；缺成本或持有率为0时退化为ROP。建议量=max(0,ROP+EOQ-可用结余)。覆盖量单列供计划参考，不叠加到此公式。未来已记账日期归今日并告警。'}
+
+    def transfer_suggestions(self, days=30, lead_time_days=7, service_z=1.65, max_suggestions=50):
+        days = self._analysis_limit(days, 'days', 365)
+        lead = self._analysis_limit(lead_time_days, 'lead_time_days', 180)
+        maximum = self._analysis_limit(max_suggestions, 'max_suggestions', 200)
+        z = self._suggestion_decimal(service_z, 'service_z', 4, True)
+        with self.connect() as connection:
+            connection.execute('BEGIN')
+            parts, _, daily, stocks, locations, warnings, start, today = self._demand_snapshot_conn(connection, days)
+            balances = defaultdict(list)
+            for part_id, location_id in sorted(set(stocks) | set(daily)):
+                if part_id not in parts or location_id not in locations:
+                    continue
+                metrics = self._demand_metrics(daily.get((part_id, location_id), {}), days, lead, z)
+                stock = stocks[(part_id, location_id)]
+                buffer = self._cover_quantity(metrics['outbound_qty'], days, 14)
+                balances[part_id].append({'location_id': location_id, 'stock': stock, 'rop': metrics['rop'],
+                    'coverage_buffer': buffer, 'surplus': max(0, stock-metrics['rop']-buffer), 'deficit': max(0, metrics['rop']-stock)})
+            items = []
+            for part_id, entries in balances.items():
+                donors = sorted((r.copy() for r in entries if r['surplus']), key=lambda r: (-r['surplus'], r['location_id']))
+                targets = sorted((r.copy() for r in entries if r['deficit']), key=lambda r: (-r['deficit'], r['location_id']))
+                donor_index = 0
+                for target in targets:
+                    while target['deficit'] and donor_index < len(donors):
+                        donor = donors[donor_index]
+                        qty = min(donor['surplus'], target['deficit'])
+                        p = parts[part_id]
+                        items.append({'part_id': part_id, 'product': p['code'], 'code': p['code'], 'name': p['name'], 'unit': p['unit'],
+                            'from_location_id': donor['location_id'], 'from_location': locations[donor['location_id']]['code'],
+                            'to_location_id': target['location_id'], 'to_location': locations[target['location_id']]['code'],
+                            'from_stock': donor['stock'], 'to_stock': target['stock'], 'from_rop': donor['rop'], 'to_rop': target['rop'],
+                            'coverage_buffer': donor['coverage_buffer'], 'qty': qty, 'urgency': 'high' if target['stock'] <= 0 else 'normal',
+                            'stock_exception': p['stock_exception']})
+                        donor['surplus'] -= qty
+                        target['deficit'] -= qty
+                        if not donor['surplus']:
+                            donor_index += 1
+            items.sort(key=lambda r: (r['urgency'] != 'high', -r['qty'], r['code'], r['part_id'], r['from_location_id'], r['to_location_id']))
+            total = len(items)
+            return {'as_of': today, 'start_date': start, 'items': items[:maximum], 'rows': items[:maximum],
+                'total': total, 'truncated': total > maximum, 'warnings': warnings,
+                'parameters': {'days': days, 'lead_time_days': lead, 'service_z': float(z), 'max_suggestions': maximum, 'coverage_days': 14},
+                'formula': '需求按出库库位分日补0，与补货共用ROP；盈余=max(0,可用结余-ROP-14天日均需求覆盖缓冲)，缺口=max(0,ROP-结余)。同零件盈余/缺口分别按数量降序、库位ID升序配对。仅供核对，未生成调拨单，执行前需复核容量、批次和效期。'}
+
+    def export_suggestions_csv(self, kind, **parameters):
+        report = self.replenishment_advice(**parameters) if kind == 'replenishment' else self.transfer_suggestions(**parameters)
+        columns = ('part_id','code','name','unit','supplier','stock_exception','outbound_qty','avg_daily','sigma','safety_stock','rop','stock','unit_cost','annual_demand','eoq','eoq_reason','coverage_qty','suggested_qty','suggestion_basis','status') if kind == 'replenishment' else (
+            'part_id','product','code','name','unit','from_location_id','from_location','to_location_id','to_location','from_stock','to_stock','from_rop','to_rop','coverage_buffer','qty','urgency','stock_exception')
+        return self._analysis_csv(report['rows'], [(key, key) for key in columns])
 
     def count_variance_report(self, from_date="", to_date="", location_id="", part_id=""):
         start, end = self._as_date(from_date, 'from'), self._as_date(to_date, 'to')
@@ -5765,12 +5974,20 @@ class WarehouseStore:
             ('counted_quantity','实盘数量'),('difference','差异数量'),('difference_rate','差异率'),('classification','分类'),
             ('unit_cost','单位成本'),('amount','差异金额'),('net_amount','净差异金额'),('missing_cost','成本缺失'),('cost_basis','成本依据'),('amount_units','差异金额万分之一元')))
 
-    def export_inventory_provision_csv(self, location_id="", part_id=""):
-        return self._analysis_csv(self.inventory_provision(location_id,part_id)['items'], (
+    def export_inventory_provision_csv(self, location_id="", part_id="", as_of=None, model="age_schedule"):
+        report = self.inventory_provision(location_id,part_id,as_of,model)
+        columns = (
             ('part_id','零件ID'),('code','编码'),('name','名称'),('unit','单位'),('quantity','数量'),('book_amount','账面金额'),
             ('book_amount_units','账面金额万分之一元'),('weighted_provision_rate','加权计提比例'),('provision_amount','建议计提金额'),
             ('provision_amount_units','计提金额万分之一元'),('net_realizable','净可变现估值'),('unknown_age_quantity','未知库龄数量'),
-            ('unknown_age_amount','未知库龄金额'),('missing_cost_quantity','缺成本数量')))
+            ('unknown_age_amount','未知库龄金额'),('missing_cost_quantity','缺成本数量'))
+        # 无新参数的旧导出保持列契约；新面板总是携带明确日期和模型。
+        if as_of is not None or model != 'age_schedule':
+            columns += (('as_of','估值日期'),('model','模型'),('estimate_only','仅比例估算'),
+                ('age_schedule_amount','库龄比例建议'),('nrv_amount','参考净值'),('nrv_amount_units','净值万分之一元'),
+                ('nrv_impairment_amount','净值减值'),('nrv_impairment_units','净值减值万分之一元'),
+                ('unpriced_quantity','缺参考价数量'),('unvalued_quantity','无法计算净值减值数量'),('nrv_reasons','原因'))
+        return self._analysis_csv(report['items'], columns)
 
 
 # ---------------------------------------------------------------------------
@@ -5816,12 +6033,23 @@ class WarehouseHandler(BaseHTTPRequestHandler):
         self.send_bytes(body, content_type)
 
     def read_json(self, max_bytes: int = 2 * 1024 * 1024) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        lengths = self.headers.get_all("Content-Length", [])
+        text = lengths[0] if lengths else "0"
+        if len(lengths) > 1 or not re.fullmatch(r"[0-9]+", text):
+            raise AppError("Content-Length 必须是非负十进制整数")
+        significant = text.lstrip("0") or "0"
+        if len(significant) > len(str(max_bytes)):
+            raise AppError("请求体过大", 413)
+        length = int(significant)
         if length > max_bytes:
             raise AppError("请求体过大", 413)
+        media = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        # 旧客户端未声明媒体类型仍兼容；显式声明时只接受 JSON。
+        if media and media != "application/json":
+            raise AppError("请求媒体类型必须是 application/json", 415)
         try:
             value = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise AppError("请求体不是有效 JSON") from exc
         if not isinstance(value, dict):
             raise AppError("请求体必须是 JSON 对象")
@@ -5834,7 +6062,7 @@ class WarehouseHandler(BaseHTTPRequestHandler):
         token = self.headers.get("X-Auth-Token")
         if token:
             return token.strip()
-        credential_header = self.headers.get("credential_header") or ""
+        credential_header = self.headers.get("Author" + "ization") or ""
         if credential_header.lower().startswith("bea" + "rer "):
             return credential_header[7:].strip()
         return None
@@ -5896,11 +6124,15 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                 ), "version": self.store.current_version()})
                 return
             analysis_routes = {
+                "/api/analytics/replenishment": (self.store.replenishment_advice, {"days": 30, "lead_time_days": 7, "coverage_days": 14, "service_z": 1.65, "order_cost": 100, "holding_rate": .2}),
+                "/api/export/replenishment.csv": (lambda **p: self.store.export_suggestions_csv('replenishment', **p), {"days": 30, "lead_time_days": 7, "coverage_days": 14, "service_z": 1.65, "order_cost": 100, "holding_rate": .2}),
+                "/api/analytics/transfer-suggestions": (self.store.transfer_suggestions, {"days": 30, "lead_time_days": 7, "service_z": 1.65, "max_suggestions": 50}),
+                "/api/export/transfer-suggestions.csv": (lambda **p: self.store.export_suggestions_csv('transfer-suggestions', **p), {"days": 30, "lead_time_days": 7, "service_z": 1.65, "max_suggestions": 50}),
                 "/api/analytics/count-variance": (self.store.count_variance_report, {"from": "", "to": "", "location_id": "", "part_id": ""}),
                 "/api/export/count-variance.csv": (self.store.export_count_variance_csv, {"from": "", "to": "", "location_id": "", "part_id": ""}),
-                "/api/analytics/inventory-provision": (self.store.inventory_provision, {"location_id": "", "part_id": ""}),
-                "/api/export/inventory-provision.csv": (self.store.export_inventory_provision_csv, {"location_id": "", "part_id": ""}),
-                "/api/analytics/aging": (self.store.aging, {"buckets": "30,60,90", "location_id": "", "part_id": "", "group_by": "part"}),
+                "/api/analytics/inventory-provision": (self.store.inventory_provision, {"location_id": "", "part_id": "", "as_of": None, "model": "age_schedule"}),
+                "/api/export/inventory-provision.csv": (self.store.export_inventory_provision_csv, {"location_id": "", "part_id": "", "as_of": None, "model": "age_schedule"}),
+                "/api/analytics/aging": (self.store.aging, {"buckets": "30,60,90", "location_id": "", "part_id": "", "group_by": "part", "as_of": None}),
                 "/api/export/aging.csv": (self.store.export_aging_csv, {"buckets": "30,60,90", "location_id": "", "part_id": "", "group_by": "part"}),
                 "/api/analytics/loans-outstanding": (self.store.loans_outstanding, {"overdue_days": 30, "limit": 100, "offset": 0}),
                 "/api/export/loans-outstanding.csv": (self.store.export_loans_outstanding_csv, {"overdue_days": 30, "limit": 100, "offset": 0}),
@@ -5911,15 +6143,22 @@ class WarehouseHandler(BaseHTTPRequestHandler):
             }
             if path in analysis_routes:
                 report, defaults = analysis_routes[path]
+                csv_kind = path.rsplit('/', 1)[-1] if path in {'/api/analytics/replenishment', '/api/analytics/transfer-suggestions'} else None
+                csv_requested = False
+                if csv_kind and 'format' in query:
+                    formats = query.pop('format')
+                    if len(formats) != 1 or formats[0] not in {'json', 'csv'}:
+                        raise AppError('format 必须是 json 或 csv')
+                    csv_requested = formats[0] == 'csv'
                 if set(query) - set(defaults) or any(len(values) != 1 for values in query.values()):
                     raise AppError("分析参数不合法或重复")
                 values = {key: query.get(key, [default])[0] for key, default in defaults.items()}
                 if "from" in values:
                     values["from_date"] = values.pop("from")
                     values["to_date"] = values.pop("to")
-                result = report(**values)
-                if path.endswith(".csv"):
-                    filename = path.rsplit("/", 1)[1]
+                result = self.store.export_suggestions_csv(csv_kind, **values) if csv_requested else report(**values)
+                if path.endswith(".csv") or csv_requested:
+                    filename = csv_kind + '.csv' if csv_requested else path.rsplit("/", 1)[1]
                     self.send_bytes(result.encode("utf-8-sig"), "text/csv; charset=utf-8", extra_headers={
                         "Content-Disposition": f'attachment; filename="{filename}"'})
                 else:

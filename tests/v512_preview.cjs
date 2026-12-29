@@ -1,0 +1,95 @@
+// 复用既有 DOM/HTTP 夹具，执行磁盘真实 app.js；不复制生产函数。
+const fs512 = require('node:fs');
+const path512 = require('node:path');
+const harness512 = fs512.readFileSync(path512.join(__dirname, 'v59_preview.cjs'), 'utf8');
+async function check512() {
+  for (const kind of ['replenishment', 'transferAdvice']) {
+    assert.ok(html.includes('id="' + kind + '-form"'));
+    const sourceReport = clone(samples[kind]);
+    sourceReport.rows[0].code = '<编码>';
+    sourceReport.rows[0].name = '<名称>&';
+    sourceReport.rows[0].from_location = '<来源>';
+    sourceReport.rows[0].to_location = '<目标>';
+    const older = select('#' + kind + '-form').submit(submit), olderRequest = pending.at(-1);
+    const newer = select('#' + kind + '-form').submit(submit), newerRequest = pending.at(-1);
+    newerRequest.respond(sourceReport); await newer;
+    const rendered = select('#' + kind + '-content').innerHTML;
+    assert.match(rendered, /&lt;编码&gt;/);
+    assert.match(rendered, /&lt;名称&gt;&amp;/);
+    assert.doesNotMatch(rendered, /<编码>|<名称>/);
+    assert.match(rendered, /capacity-risk/);
+    assert.match(rendered, /生效条件/);
+    if (kind === 'transferAdvice') {
+      assert.match(rendered, /&lt;来源&gt;/);
+      assert.match(rendered, /&lt;目标&gt;/);
+      assert.match(rendered, /14天/);
+    }
+    olderRequest.respond({error: '<过期错误>'}); await older;
+    assert.equal(select('#' + kind + '-content').innerHTML, rendered);
+    const endpoint = kind === 'replenishment' ? 'replenishment' : 'transfer-suggestions';
+    const query = state[kind + 'Query'];
+    const download = select('#export-' + kind).click(), downloadRequest = pending.at(-1);
+    assert.equal(downloadRequest.url, '/api/export/' + endpoint + '.csv?' + query);
+    const otherKind = kind === 'replenishment' ? 'transferAdvice' : 'replenishment';
+    select('#' + otherKind + '-form').input();
+    downloadRequest.respond({}); await download;
+    assert.equal(downloads.at(-1).download, endpoint + '.csv');
+    const count = downloads.length;
+    const staleDownload = select('#export-' + kind).click(), staleDownloadRequest = pending.at(-1);
+    select('#' + kind + '-days').value = '99'; select('#' + kind + '-form').input();
+    staleDownloadRequest.respond({}); await staleDownload;
+    assert.equal(downloads.length, count);
+    assert.equal(state[kind + 'Query'], null);
+    assert.equal(select('#export-' + kind).disabled, true);
+    const late = select('#' + kind + '-form').submit(submit), lateRequest = pending.at(-1);
+    select('#' + kind + '-form').input();
+    lateRequest.respond(sourceReport); await late;
+    assert.match(select('#' + kind + '-content').innerHTML, /重新查询/);
+    assert.equal(state[kind + 'Query'], null);
+    const empty = select('#' + kind + '-form').submit(submit);
+    pending.at(-1).respond({...sourceReport, rows: [], items: []}); await empty;
+    assert.match(select('#' + kind + '-content').innerHTML, /暂无/);
+    assert.equal(select('#export-' + kind).disabled, true);
+    const failed = select('#' + kind + '-form').submit(submit);
+    pending.at(-1).respond({error: '<当前错误>'}); await failed;
+    assert.match(select('#' + kind + '-content').innerHTML, /&lt;当前错误&gt;/);
+    assert.equal(select('#export-' + kind).disabled, true);
+    // 版本自动重载须同步恢复输入、实际请求、展示条件和导出条件。
+    select('#' + kind + '-days').value = '30';
+    const successful = select('#' + kind + '-form').submit(submit);
+    pending.at(-1).respond(sourceReport); await successful;
+    const saved = state[kind + 'Query'];
+    state.lastAnalysisQueries = {[kind]: saved};
+    select('#' + kind + '-days').value = '999';
+    const timers = []; context.setTimeout = callback => timers.push(callback);
+    context.scheduleAnalysisReload(); timers.shift()();
+    assert.equal(pending.at(-1).url, '/api/analytics/' + endpoint + '?' + saved);
+    assert.equal(select('#' + kind + '-days').value, '30');
+    pending.at(-1).respond(sourceReport);
+    await new Promise(setImmediate); await new Promise(setImmediate);
+    assert.match(select('#' + kind + '-content').innerHTML, /days=30/);
+    assert.equal(state[kind + 'Query'], saved);
+    const staleEpoch = select('#' + kind + '-form').submit(submit), epochRequest = pending.at(-1);
+    state.epoch = kind;
+    context.invalidateInventoryPanels();
+    const cleared = select('#' + kind + '-content').innerHTML;
+    epochRequest.respond(sourceReport); await staleEpoch;
+    assert.equal(select('#' + kind + '-content').innerHTML, cleared);
+    console.log('v5.12 ' + kind + ' escaping empty error stale download reload OK');
+  }
+  select('#provision-as-of').value = '2032-03-15';
+  select('#provision-model').value = 'nrv';
+  const provision = select('#provision-form').submit(submit);
+  assert.match(pending.at(-1).url, /as_of=2032-03-15&model=nrv/);
+  pending.at(-1).respond(samples.provision); await provision;
+  assert.match(select('#provision-content').innerHTML, /参考净值减值/);
+  assert.match(select('#provision-content').innerHTML, /2032-03-15/);
+  const exportProvision = select('#export-provision').click();
+  assert.match(pending.at(-1).url, /inventory-provision.csv.*as_of=2032-03-15.*model=nrv/);
+  pending.at(-1).respond({}); await exportProvision;
+  assert.equal(downloads.at(-1).download, 'inventory-provision.csv');
+  console.log('v5.12 provision as_of JSON CSV DOM aligned OK');
+  console.log('v5.12 frontend OK');
+}
+const deadline512 = setTimeout(() => { console.error('v5.12 frontend unfinished'); process.exitCode = 1; }, 5000);
+eval(harness512.slice(0, harness512.indexOf('async function check()')) + '(' + check512.toString() + ')().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => clearTimeout(deadline512));');

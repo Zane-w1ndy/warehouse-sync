@@ -33,6 +33,10 @@ const state = {
   provisionRequestId: 0,
   varianceQuery: null,
   provisionQuery: null,
+  replenishmentRequestId: 0,
+  replenishmentQuery: null,
+  transferAdviceRequestId: 0,
+  transferAdviceQuery: null,
   lastAnalysisQueries: {},
   analysisReloadId: 0,
   fefoRequestId: 0,
@@ -446,6 +450,8 @@ function invalidateInventoryPanels() {
     clearV510Analysis('outstanding');
     clearV510Analysis('variance');
     clearV510Analysis('provision');
+    clearV510Analysis('replenishment');
+    clearV510Analysis('transferAdvice');
   }
 }
 
@@ -523,7 +529,9 @@ const V510_ANALYSIS = {
   aging: {path: 'aging', fields: {buckets: '#aging-buckets', location_id: '#aging-location', part_id: '#aging-part', group_by: '#aging-group'}},
   outstanding: {path: 'loans-outstanding', fields: {overdue_days: '#outstanding-days', limit: '#outstanding-limit', offset: '#outstanding-offset'}},
   variance: {path: 'count-variance', fields: {from: '#variance-from', to: '#variance-to', location_id: '#variance-location', part_id: '#variance-part'}},
-  provision: {path: 'inventory-provision', fields: {location_id: '#provision-location', part_id: '#provision-part'}},
+  provision: {path: 'inventory-provision', fields: {location_id: '#provision-location', part_id: '#provision-part', as_of: '#provision-as-of', model: '#provision-model'}},
+  replenishment: {path: 'replenishment', fields: {days: '#replenishment-days', lead_time_days: '#replenishment-lead', coverage_days: '#replenishment-coverage', service_z: '#replenishment-z', order_cost: '#replenishment-order', holding_rate: '#replenishment-holding'}},
+  transferAdvice: {path: 'transfer-suggestions', fields: {days: '#transferAdvice-days', lead_time_days: '#transferAdvice-lead', service_z: '#transferAdvice-z', max_suggestions: '#transferAdvice-max'}},
 };
 
 function clearV510Analysis(kind) {
@@ -534,6 +542,7 @@ function clearV510Analysis(kind) {
 }
 
 function renderV510Analysis(kind, report) {
+  if (kind === 'replenishment' || kind === 'transferAdvice') return renderV512Analysis(kind, report);
   if (kind === 'variance' || kind === 'provision') return renderV511Analysis(kind, report);
   const missing = value => value === null ? '未知' : number(value);
   if (kind === 'aging') {
@@ -566,13 +575,25 @@ async function loadV510Analysis(kind, savedQuery = null) {
   const config = V510_ANALYSIS[kind];
   state[kind + 'Query'] = null;
   $('#export-' + kind).disabled = true;
-  const query = savedQuery ?? new URLSearchParams(Object.fromEntries(Object.entries(config.fields).map(([key, selector]) => [key, $(selector).value.trim() || (kind === 'outstanding' && key === 'limit' ? '100' : kind === 'outstanding' && key === 'offset' ? '0' : '')]))).toString();
+  if (savedQuery !== null) {
+    const saved = new URLSearchParams(savedQuery);
+    for (const [key, selector] of Object.entries(config.fields)) $(selector).value = saved.get(key) ?? '';
+  }
+  const parameters = new URLSearchParams(savedQuery ?? new URLSearchParams(Object.fromEntries(Object.entries(config.fields).map(([key, selector]) => [key, $(selector).value.trim() || (kind === 'outstanding' && key === 'limit' ? '100' : kind === 'outstanding' && key === 'offset' ? '0' : kind === 'provision' && key === 'model' ? 'nrv' : '')]))).toString());
+  if (kind === 'provision' && !parameters.get('as_of')) parameters.delete('as_of');
+  let query = parameters.toString();
   const version = state.version, epoch = state.epoch;
   $('#' + kind + '-content').innerHTML = '<div class="loading-state">正在查询分析…</div>';
   try {
     const report = await api('/api/analytics/' + config.path + '?' + query);
     if (requestId !== state[kind + 'RequestId'] || version !== state.version || epoch !== state.epoch) return;
-    $('#' + kind + '-content').innerHTML = renderV510Analysis(kind, report);
+    if (kind === 'provision') {
+      parameters.set('as_of', report.as_of);
+      $('#provision-as-of').value = report.as_of;
+      query = parameters.toString();
+    }
+    const conditions = Array.from(parameters, ([key, value]) => key + '=' + value).join(' · ');
+    $('#' + kind + '-content').innerHTML = '<p class="muted analysis-effective">生效条件：' + esc(conditions) + '</p>' + renderV510Analysis(kind, report);
     state[kind + 'Query'] = query;
     state.lastAnalysisQueries[kind] = query;
     $('#export-' + kind).disabled = !report.items.length;
@@ -983,7 +1004,8 @@ async function downloadFile(path, fallbackName) {
   const id = state.downloadRequestIds[fallbackName] = (state.downloadRequestIds[fallbackName] || 0) + 1;
   const owner = {'slow-moving.csv': 'slowMovingRequestId', 'stock-flow.csv': 'stockFlowRequestId',
     'location-utilization.csv': 'utilizationRequestId', 'aging.csv': 'agingRequestId', 'loans-outstanding.csv': 'outstandingRequestId',
-    'count-variance.csv': 'varianceRequestId', 'inventory-provision.csv': 'provisionRequestId'}[fallbackName];
+    'count-variance.csv': 'varianceRequestId', 'inventory-provision.csv': 'provisionRequestId',
+    'replenishment.csv': 'replenishmentRequestId', 'transfer-suggestions.csv': 'transferAdviceRequestId'}[fallbackName];
   const snapshot = [state.version, state.epoch, owner ? state[owner] : ''].join('|');
   const current = () => state.downloadRequestIds[fallbackName] === id && snapshot ===
     [state.version, state.epoch, owner ? state[owner] : ''].join('|');
@@ -1332,6 +1354,8 @@ document.addEventListener('click', async (event) => {
   else if (retry?.dataset.retry === '#outstanding-content') await loadV510Analysis('outstanding');
   else if (retry?.dataset.retry === '#variance-content') await loadV510Analysis('variance');
   else if (retry?.dataset.retry === '#provision-content') await loadV510Analysis('provision');
+  else if (retry?.dataset.retry === '#replenishment-content') await loadV510Analysis('replenishment');
+  else if (retry?.dataset.retry === '#transferAdvice-content') await loadV510Analysis('transferAdvice');
   else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
@@ -1349,7 +1373,7 @@ $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
 $('#utilization-refresh').addEventListener('click', loadLocationUtilization);
-for (const kind of ['aging', 'outstanding', 'variance', 'provision']) {
+for (const kind of ['aging', 'outstanding', 'variance', 'provision', 'replenishment', 'transferAdvice']) {
   $('#' + kind + '-form').addEventListener('submit', event => { event.preventDefault(); return loadV510Analysis(kind); });
   $('#' + kind + '-form').addEventListener('input', () => clearV510Analysis(kind));
   $('#export-' + kind).addEventListener('click', () => {
@@ -1523,6 +1547,10 @@ function scheduleAnalysisReload() {
     for (const [kind, query] of Object.entries(saved)) {
       const field = kind === 'slow' ? 'slowMovingRequestId' : kind === 'flow' ? 'stockFlowRequestId' : kind + 'RequestId';
       if (state[field] !== guards[kind]) continue;
+      if (kind === 'slow') {
+        const filters = new URLSearchParams(query);
+        $('#slow-days').value = filters.get('days'); $('#slow-cover-days').value = filters.get('cover_days');
+      } else if (kind === 'flow') $('#flow-months').value = new URLSearchParams(query).get('months');
       work.push(kind === 'slow' ? loadSlowMoving(query) : kind === 'flow' ? loadStockFlow(query) : loadV510Analysis(kind, query));
     }
     Promise.allSettled(work);
@@ -1551,10 +1579,21 @@ function renderV511Analysis(kind, report) {
   const rows = report.items.map(item => '<tr><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + number(item.quantity) + '</td><td>' +
     amount(item.book_amount) + '</td><td>' + percent(item.weighted_provision_rate) + '</td><td>' + amount(item.provision_amount) + '</td><td>' + amount(item.net_realizable) +
     '</td><td>' + number(item.unknown_age_quantity) + '<small>' + money(item.unknown_age_amount) + '</small></td><td>' + number(item.missing_cost_quantity) + '</td></tr>');
-  return '<p class="muted">截至 ' + esc(report.as_of) + ' · 账面金额 ' + money(report.totals.book_amount) + ' · 建议计提 ' + money(report.totals.provision_amount) +
+  return '<p class="muted">模型：' + esc(report.model === 'nrv' ? '参考净值减值（当前售价，未扣销售费用）' : '库龄比例管理估算') + ' · 独立净值减值 ' + money(report.totals.nrv_impairment_amount) + ' · 缺参考价数量 ' + number(report.totals.unpriced_quantity) + ' · 原因 ' + esc((report.totals.nrv_reasons || []).join('、')) + '</p><p class="muted">截至 ' + esc(report.as_of) + ' · 账面金额 ' + money(report.totals.book_amount) + ' · 建议计提 ' + money(report.totals.provision_amount) +
     ' · 净可变现估值 ' + money(report.totals.net_realizable) + ' · 未知库龄 ' + number(report.totals.unknown_age_quantity) + ' · 缺成本数量 ' + number(report.totals.missing_cost_quantity) + '</p>' +
     (rows.length ? batchTable('库存减值计提建议', ['零部件','数量','账面金额','加权比例','建议计提','净可变现估值','未知库龄 / 金额','缺成本数量'],rows) :
       '<div class="empty-state">暂无可计提库存</div>') + '<p class="muted">' + esc(report.formula) + '</p>';
+}
+
+function renderV512Analysis(kind, report) {
+  const warnings = (report.warnings || []).length ? '<p class="capacity-risk">数据异常：' + esc(report.warnings.map(item => item.kind).join('、')) + '</p>' : '';
+  if (kind === 'replenishment') {
+    const labels = {stockout_risk: '缺货风险', below_rop: '低于再订货点', ok: '正常'};
+    const rows = report.rows.map(item => '<tr class="' + (item.status === 'ok' ? 'advice-ok' : 'capacity-risk') + '"><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + number(item.stock) + '</td><td>' + number(item.avg_daily) + '<small>σ ' + number(item.sigma) + '</small></td><td>' + number(item.safety_stock) + '</td><td>' + number(item.rop) + '</td><td>' + (item.eoq === null ? '无法估算' : number(item.eoq)) + '<small>' + esc(item.eoq_reason || '') + '</small></td><td>' + number(item.suggested_qty) + '</td><td>' + esc(labels[item.status] || item.status) + '</td></tr>');
+    return '<p class="muted">截至 ' + esc(report.as_of) + ' · 零件 ' + number(report.summary.part_count) + ' · 缺货风险 ' + number(report.summary.stockout_risk_count) + ' · 低于再订货点 ' + number(report.summary.below_rop_count) + '</p>' + warnings + (rows.length ? batchTable('补货建议', ['零部件','结余','日均 / 标准差','安全库存','再订货点','经济批量','建议订货量','状态'], rows) : '<div class="empty-state">窗口内暂无出库需求</div>') + '<p class="muted">' + esc(report.formula) + '</p>';
+  }
+  const rows = report.rows.map(item => '<tr' + (item.urgency === 'high' ? ' class="capacity-risk"' : '') + '><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + esc(item.from_location) + '<small>结余 ' + number(item.from_stock) + '</small></td><td>' + esc(item.to_location) + '<small>结余 ' + number(item.to_stock) + ' / ROP ' + number(item.to_rop) + '</small></td><td>' + number(item.qty) + '</td><td>' + esc(item.urgency === 'high' ? '高' : '普通') + '</td></tr>');
+  return '<p class="muted">截至 ' + esc(report.as_of) + ' · 建议共 ' + number(report.total) + ' 条 · 当前显示 ' + number(report.rows.length) + (report.truncated ? '（已按上限截断）' : '') + ' · 盈余保留14天需求缓冲</p>' + warnings + (rows.length ? batchTable('调拨建议', ['零部件','来源库位','目标库位','建议数量','紧急度'], rows) : '<div class="empty-state">暂无可配对的跨库位盈余和缺口</div>') + '<p class="muted">' + esc(report.formula) + '</p>';
 }
 
 (async function init() {

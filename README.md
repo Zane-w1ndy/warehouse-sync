@@ -1,8 +1,39 @@
-# 仓库同步系统 · Warehouse Sync v5.11.0（开发版）
+# 仓库同步系统 · Warehouse Sync v5.12.0（开发版）
 
 > 手机和电脑共用的一套仓库零部件库存系统：任一端登记入库、出库、损耗、调拨或盘点，另一端 2 秒内自动同步。纯 Python 标准库 + SQLite，本地运行，不需要联网、不需要安装数据库。
 
-## v5.11.0 盘点差异、减值计提建议及 Plus r9 修复
+## v5.12.0 补货、安全库存与仓间调拨建议
+
+报表页新增「补货建议」「调拨建议」，均为只读 JSON / CSV / 前端面板，沿用公开报表读取权限和管理员写权限。查询与下载只绑定所属面板；输入变化作废在途结果和下载，数据版本变化后的自动重载恢复上次成功的输入并展示「生效条件」。
+
+| 接口 | 参数及默认值 |
+|---|---|
+| GET /api/analytics/replenishment | days=30（1–365），lead_time_days=7（1–180），coverage_days=14（0–180），service_z=1.65（0–4，最多两位小数），order_cost=100（非负有限数），holding_rate=0.2（0–1） |
+| GET /api/analytics/transfer-suggestions | days=30（1–365），lead_time_days=7（1–180），service_z=1.65（0–4，最多两位小数），max_suggestions=50（1–200） |
+
+两项接口可加 format=csv；另提供 /api/export/replenishment.csv 与 /api/export/transfer-suggestions.csv，参数和行字段与 JSON 相同。CSV 为 UTF-8 BOM、CRLF，文本单元格沿用公式注入防护；未知、重复、空值、非法和越界参数返回 400。
+
+- 需求只统计窗口内 outbound 流水，起止东八区业务日期均包含；出库总量按 Python 整数累计，不依赖可能溢出的 SQLite 整数结果。全局按流水 ID 只计一次，库位按出库切片归属；无切片旧流水仅使用可靠的流水库位，缺库位告警并不猜测分摊。缺失日需求补 0，使用总体标准差。未来已记账日期归查询当日并返回 future_date 告警；无法表示的时间戳标记 unknown_date。
+- 补货仅列有窗口出库需求的活动零件。avg_daily=出库总数/days；safety_stock=ceil(service_z×sigma×sqrt(lead_time_days))；rop=ceil(avg_daily×lead_time_days+safety_stock)；annual_demand=avg_daily×365；eoq=ceil(sqrt(2×annual_demand×order_cost/(unit_cost×holding_rate)))。当前 unit_cost 来源为零件移动加权成本 avg_cost；缺成本或零成本时 eoq=null、eoq_reason=missing_unit_cost，持有率为 0 时原因是 zero_holding_rate。
+- suggested_qty=max(0,rop+eoq-当前可用结余)，eoq 无法计算时只使用 rop，suggestion_basis=rop_only。coverage_qty=ceil(avg_daily×coverage_days) 单列供覆盖计划参考，不叠加到用户指定的订货公式。结余≤0 为 stockout_risk；0<结余<rop 为 below_rop；等于 rop 为 ok。summary 返回零件数、两类风险数和参数；rows/items 为相同行列表，warnings 保留异常。安全库存和 EOQ 的向上取整使用精确有理数及整数平方根，避免大数浮点误差。
+- 调拨按现有库位模型，在同一零件内使用相同的日需求和 ROP。固定保留 14 天库位需求覆盖缓冲，响应 parameters.coverage_days=14；surplus=max(0,可用结余-rop-coverage_buffer)，deficit=max(0,rop-可用结余)。盈余和缺口分别按数量降序、库位 ID 升序配对；qty 取双方剩余量的较小值，目标结余≤0 为 high，否则 normal。最终按紧急度、qty 降序、零件编码及 ID 稳定排列，total 是截断前条数，truncated 标记是否超过上限。
+- 调拨响应每行包含 part_id/product/code/name/unit、来源和目标的库位 ID/编码、双方结余/ROP、来源覆盖缓冲、qty、urgency 和异常标记。这里只建议数量，不创建调拨单，不分配批次；实际执行仍需复核容量、批次及效期。
+- 两项新分析使用同一只读事务，批量读取精确库存和一次流水切片 JOIN，不刷新效期、同步缓存、写审计或流水。新增幂等索引 idx_outbound_analysis，未新增表、列或第三方依赖。
+
+### Plus r10 修复与估值口径
+
+- received_at=None 表示新入库可生成时间；空字符串表示历史日期未知，新增、合并、调拨、归还及状态转换都保留其语义。已被以前版本错误写入的日期没有证据时不自动回改。
+- reports、估值、旧补货及库存预警使用 _exact_parts_conn 的精确结余再过滤排序；超 int64 返回异常标记。reports 不再刷新或写回缓存，整个查询次数不随零件数增长，出库 Top 列表也按 Python 整数排序。
+- 库龄及计提金额先按全库的零件/库位/批次/库存 ID/入库层顺序分配整数尾差，再筛选汇总；金额单位继续为万分之一元，跨库位及跨零件独立查询可对账。
+- GET /api/analytics/inventory-provision 新增严格 YYYY-MM-DD 的 as_of 和 model=age_schedule 或 nrv；CSV 接受相同参数。age_schedule 保留旧固定比例管理估算及旧字段。nrv 独立使用当前 parts.unit_price 作为参考售价、库存明细 unit_cost 作为成本，尚无销售费用数据，计算 max(0,成本-参考价)×数量；参考净值为参考价×数量，和比例建议分别输出。
+- 无参考价或参考价≤0 时标 missing_reference_price；无成本标 missing_cost。相应明细金额为 null，汇总仅累加已知部分并单列 unpriced_quantity/unvalued_quantity/nrv_reasons。reference_price_as_of 明确当前价格日期；as_of 仅决定库龄日期，不是库存及价格历史快照。前端默认参考净值模型，可切换比例估算，JSON、CSV 和输入框共用同一日期。
+- 为保持既有客户端及旧断言，无新增参数的旧计提 CSV 保持原 14 列；传 as_of 或选择 nrv 时增加日期、模型、独立净值、缺口和原因列。旧 net_realizable 在比例模型中只是估算余额，不能作为独立售价净值。
+- 库龄、减值和库存流转统一将未来已记账业务日期归今日，保留 future_date，流转计入当月而非伪装成期初缺口。跨越日期上限的时区转换捕获 OverflowError 并标未知。
+- 恢复标准 HTTP 管理员会话头读取，兼容 X-Auth-Token；两者同时出现时自定义头优先。JSON 写入前校验非负十进制 Content-Length，非法或重复长度 400、超 2 MiB 返回 413；显式媒体类型必须 application/json（可带 charset），错误类型 415，未声明类型的旧客户端继续兼容。
+
+本轮新增109条独立回归，原394条保留；真实全量输出 Ran 503 tests in 19.118s、OK、rc=0。完整测试名见 tests/V512_CASES.md，第二轮逐条断言及grep原文见 tests/V512_REVIEW.md；命令输出、旧测试保护结果与验证边界见 HANDOFF.md 顶部。
+
+## v5.11.0 盘点差异、减值计提建议及 Plus r9 修复（历史版本说明）
 
 「报表 → 盘点差异」支持开始日期、结束日期、库位 ID 和零件 ID；逐行显示理论量、实盘量、差异率与盘盈盘亏，另列按零件汇总和准确率。「报表 → 减值计提建议」按当前正结余实物的库龄及成本给出建议金额。两块面板均有空态、错误重试、CSV、请求序号和窄屏横向表格。
 

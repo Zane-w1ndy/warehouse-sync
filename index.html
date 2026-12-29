@@ -129,6 +129,28 @@
 
       <section class="page-section" id="reports">
         <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>补货建议</h2><p>按出库需求与当前可用结余计算安全库存、再订货点和经济批量；仅提供只读建议。</p></div></div>
+          <form id="replenishment-form" class="report-filter">
+            <label>回看天数<input id="replenishment-days" type="number" min="1" max="365" value="30" required></label>
+            <label>提前期天数<input id="replenishment-lead" type="number" min="1" max="180" value="7" required></label>
+            <label>目标覆盖天数<input id="replenishment-coverage" type="number" min="0" max="180" value="14" required></label>
+            <label>安全系数<input id="replenishment-z" type="number" min="0" max="4" step="0.01" value="1.65" required></label>
+            <label>单次订货成本<input id="replenishment-order" type="number" min="0" step="any" value="100" required></label>
+            <label>年持有成本率<input id="replenishment-holding" type="number" min="0" max="1" step="any" value="0.2" required></label>
+            <button class="button button-primary" type="submit">查询补货建议</button><button id="export-replenishment" class="button button-ghost" type="button" disabled>下载补货 CSV</button>
+          </form><div id="replenishment-content" aria-live="polite"><div class="empty-state">查询后显示补货建议</div></div>
+        </article>
+        <article class="panel analysis-panel">
+          <div class="panel-heading"><div><h2>调拨建议</h2><p>同零件跨库位配对；盈余保留14天需求缓冲，不生成调拨单。</p></div></div>
+          <form id="transferAdvice-form" class="report-filter">
+            <label>回看天数<input id="transferAdvice-days" type="number" min="1" max="365" value="30" required></label>
+            <label>提前期天数<input id="transferAdvice-lead" type="number" min="1" max="180" value="7" required></label>
+            <label>安全系数<input id="transferAdvice-z" type="number" min="0" max="4" step="0.01" value="1.65" required></label>
+            <label>最多显示<input id="transferAdvice-max" type="number" min="1" max="200" value="50" required></label>
+            <button class="button button-primary" type="submit">查询调拨建议</button><button id="export-transferAdvice" class="button button-ghost" type="button" disabled>下载调拨 CSV</button>
+          </form><div id="transferAdvice-content" aria-live="polite"><div class="empty-state">查询后显示调拨建议</div></div>
+        </article>
+        <article class="panel analysis-panel">
           <div class="panel-heading"><div><h2>盘点差异</h2><p>理论量采用盘点单创建时的库存快照，起止业务日期包含当日。缺少历史成本的金额单列。</p></div></div>
           <form id="variance-form" class="report-filter">
             <label>开始日期<input id="variance-from" type="date"></label><label>结束日期<input id="variance-to" type="date"></label>
@@ -139,6 +161,8 @@
         <article class="panel analysis-panel">
           <div class="panel-heading"><div><h2>减值计提建议</h2><p>0–90 天 0%，91–180 天 10%，181–365 天 30%，超过 365 天 50%；未知库龄按 0 计提，缺成本单列。</p></div></div>
           <form id="provision-form" class="report-filter">
+            <label>估值日期<input id="provision-as-of" type="date"></label>
+            <label>计提模型<select id="provision-model"><option value="nrv">参考净值减值</option><option value="age_schedule">库龄比例管理估算</option></select></label>
             <label>库位 ID（可空）<input id="provision-location" type="number" min="1"></label><label>零件 ID（可空）<input id="provision-part" type="number" min="1"></label>
             <button class="button button-primary" type="submit">查询计提建议</button><button id="export-provision" class="button button-ghost" type="button" disabled>下载计提建议 CSV</button>
           </form><div id="provision-content" aria-live="polite"><div class="empty-state">查询后显示减值计提建议</div></div>
@@ -231,7 +255,7 @@
         <div class="panel-heading"><div><h2>最近变更</h2><p>审计日志用于追踪每一次库存变化</p></div><button class="button button-ghost" id="audit-button">查看完整记录</button></div>
         <div id="activity-list" class="activity-list"></div>
       </section>
-      <footer>Warehouse Sync v5.11.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
+      <footer>Warehouse Sync v5.12.0 · 数据保存在本机 SQLite · <span id="footer-status">等待连接</span></footer>
     </main>
   </div>
 
