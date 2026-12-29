@@ -1,5 +1,12 @@
 # 版本记录
 
+## v5.13.0（工作区）
+
+- 新增 `GET /api/analytics/demand-forecast` 和 `GET /api/export/demand-forecast.csv`。默认 days=90、horizon=14、alpha=0.30、min_history=7，支持 location_id。出库补零后按 L₁=y₁、Lₜ=αyₜ+(1−α)Lₜ₋₁ 平滑，未来总量为 Lₙ×horizon。返回一步 MAE、RMSE、正需求日期的 MAPE 和有符号偏差。可预测为 ok，非零出库日不足为 insufficient_history，无出库记入 NO_OUTBOUND 排除表。
+- 新增 `GET /api/analytics/cycle-count-plan` 和 `GET /api/export/cycle-count-plan.csv`。as_of 默认业务日，a_days/b_days/c_days 默认 7/14/30，lookback_days=180、horizon_days=30、include_never_counted=true，可选 location_id。沿用现有 ABC 分类，最近有效过账日加类别间隔得出到期日。状态为 overdue、due_today、due_soon（1–7 天）、scheduled（超过 7 天）或 never_counted（回看期内无记录，立即到期）。按权重×(1+min(逾期天数,365)) 排优先级，排班含逾期原到期日。
+- 新报表使用只读事务，沿用公开读取和管理员写入权限。两个前端面板支持独立 CSV、错误重试、迟到响应保护和恢复上次成功条件。两个新 CSV 均为 UTF-8 无 BOM，旧导出编码不变。参数范围、字段及边界详见 README。
+- 新增 80 条独立回归，原 503 条保留。全量实跑 Ran 583 tests in 31.052s，OK，TCP=544，fallback=0。完整测试名及固定样例见 [验收清单](tests/V513_CASES.md)。
+
 ## v5.12.0（2026-12-29 工作区）
 
 - 修复 Plus r10 三项 P1、六项 P2：历史未知日期继续流转保真、所有相关统计使用精确库存、标准鉴权兼容、跨筛选金额守恒、独立净值及显式日期、未来日期统一、重载输入一致、reports 批量只读和请求体校验。

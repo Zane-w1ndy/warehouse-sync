@@ -37,6 +37,10 @@ const state = {
   replenishmentQuery: null,
   transferAdviceRequestId: 0,
   transferAdviceQuery: null,
+  forecastRequestId: 0,
+  forecastQuery: null,
+  cyclePlanRequestId: 0,
+  cyclePlanQuery: null,
   lastAnalysisQueries: {},
   analysisReloadId: 0,
   fefoRequestId: 0,
@@ -446,12 +450,7 @@ function invalidateInventoryPanels() {
   const download = $('#export-utilization');
   if (download) download.disabled = true;
   if (typeof clearV510Analysis === 'function') {
-    clearV510Analysis('aging');
-    clearV510Analysis('outstanding');
-    clearV510Analysis('variance');
-    clearV510Analysis('provision');
-    clearV510Analysis('replenishment');
-    clearV510Analysis('transferAdvice');
+    for (const kind of Object.keys(V510_ANALYSIS)) clearV510Analysis(kind);
   }
 }
 
@@ -526,6 +525,13 @@ async function loadStockFlow(savedQuery = null) {
 }
 
 const V510_ANALYSIS = {
+  forecast: {path: 'demand-forecast', optional: ['location_id'], fields: {
+    days: '#forecast-days', horizon: '#forecast-horizon', alpha: '#forecast-alpha',
+    min_history: '#forecast-min', location_id: '#forecast-location'}},
+  cyclePlan: {path: 'cycle-count-plan', optional: ['as_of', 'location_id'], fields: {
+    a_days: '#cyclePlan-a', b_days: '#cyclePlan-b', c_days: '#cyclePlan-c',
+    lookback_days: '#cyclePlan-lookback', horizon_days: '#cyclePlan-horizon',
+    include_never_counted: '#cyclePlan-include', location_id: '#cyclePlan-location', as_of: '#cyclePlan-as-of'}},
   aging: {path: 'aging', fields: {buckets: '#aging-buckets', location_id: '#aging-location', part_id: '#aging-part', group_by: '#aging-group'}},
   outstanding: {path: 'loans-outstanding', fields: {overdue_days: '#outstanding-days', limit: '#outstanding-limit', offset: '#outstanding-offset'}},
   variance: {path: 'count-variance', fields: {from: '#variance-from', to: '#variance-to', location_id: '#variance-location', part_id: '#variance-part'}},
@@ -542,6 +548,7 @@ function clearV510Analysis(kind) {
 }
 
 function renderV510Analysis(kind, report) {
+  if (kind === 'forecast' || kind === 'cyclePlan') return renderPlanning(kind, report);
   if (kind === 'replenishment' || kind === 'transferAdvice') return renderV512Analysis(kind, report);
   if (kind === 'variance' || kind === 'provision') return renderV511Analysis(kind, report);
   const missing = value => value === null ? '未知' : number(value);
@@ -581,22 +588,24 @@ async function loadV510Analysis(kind, savedQuery = null) {
   }
   const parameters = new URLSearchParams(savedQuery ?? new URLSearchParams(Object.fromEntries(Object.entries(config.fields).map(([key, selector]) => [key, $(selector).value.trim() || (kind === 'outstanding' && key === 'limit' ? '100' : kind === 'outstanding' && key === 'offset' ? '0' : kind === 'provision' && key === 'model' ? 'nrv' : '')]))).toString());
   if (kind === 'provision' && !parameters.get('as_of')) parameters.delete('as_of');
+  for (const key of config.optional || []) if (!parameters.get(key)) parameters.delete(key);
   let query = parameters.toString();
   const version = state.version, epoch = state.epoch;
   $('#' + kind + '-content').innerHTML = '<div class="loading-state">正在查询分析…</div>';
   try {
     const report = await api('/api/analytics/' + config.path + '?' + query);
     if (requestId !== state[kind + 'RequestId'] || version !== state.version || epoch !== state.epoch) return;
-    if (kind === 'provision') {
-      parameters.set('as_of', report.as_of);
-      $('#provision-as-of').value = report.as_of;
+    if (kind === 'provision' || kind === 'cyclePlan') {
+      const asOf = kind === 'cyclePlan' ? report.summary.as_of : report.as_of;
+      parameters.set('as_of', asOf);
+      $(config.fields.as_of).value = asOf;
       query = parameters.toString();
     }
     const conditions = Array.from(parameters, ([key, value]) => key + '=' + value).join(' · ');
     $('#' + kind + '-content').innerHTML = '<p class="muted analysis-effective">生效条件：' + esc(conditions) + '</p>' + renderV510Analysis(kind, report);
     state[kind + 'Query'] = query;
     state.lastAnalysisQueries[kind] = query;
-    $('#export-' + kind).disabled = !report.items.length;
+    $('#export-' + kind).disabled = !(report.items ?? report.rows).length;
   } catch (error) {
     if (requestId === state[kind + 'RequestId'] && version === state.version && epoch === state.epoch) renderLoadError('#' + kind + '-content', error.message);
   }
@@ -1005,7 +1014,8 @@ async function downloadFile(path, fallbackName) {
   const owner = {'slow-moving.csv': 'slowMovingRequestId', 'stock-flow.csv': 'stockFlowRequestId',
     'location-utilization.csv': 'utilizationRequestId', 'aging.csv': 'agingRequestId', 'loans-outstanding.csv': 'outstandingRequestId',
     'count-variance.csv': 'varianceRequestId', 'inventory-provision.csv': 'provisionRequestId',
-    'replenishment.csv': 'replenishmentRequestId', 'transfer-suggestions.csv': 'transferAdviceRequestId'}[fallbackName];
+    'replenishment.csv': 'replenishmentRequestId', 'transfer-suggestions.csv': 'transferAdviceRequestId',
+    'demand-forecast.csv': 'forecastRequestId', 'cycle-count-plan.csv': 'cyclePlanRequestId'}[fallbackName];
   const snapshot = [state.version, state.epoch, owner ? state[owner] : ''].join('|');
   const current = () => state.downloadRequestIds[fallbackName] === id && snapshot ===
     [state.version, state.epoch, owner ? state[owner] : ''].join('|');
@@ -1350,13 +1360,11 @@ document.addEventListener('click', async (event) => {
   else if (retry?.dataset.retry === '#trace-content') await loadTrace();
   else if (retry?.dataset.retry === '#slow-content') await loadSlowMoving();
   else if (retry?.dataset.retry === '#flow-content') await loadStockFlow();
-  else if (retry?.dataset.retry === '#aging-content') await loadV510Analysis('aging');
-  else if (retry?.dataset.retry === '#outstanding-content') await loadV510Analysis('outstanding');
-  else if (retry?.dataset.retry === '#variance-content') await loadV510Analysis('variance');
-  else if (retry?.dataset.retry === '#provision-content') await loadV510Analysis('provision');
-  else if (retry?.dataset.retry === '#replenishment-content') await loadV510Analysis('replenishment');
-  else if (retry?.dataset.retry === '#transferAdvice-content') await loadV510Analysis('transferAdvice');
-  else if (retry) { await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]); }
+  else if (retry) {
+    const kind = Object.keys(V510_ANALYSIS).find(key => retry.dataset.retry === '#' + key + '-content');
+    if (kind) await loadV510Analysis(kind);
+    else await Promise.all([loadLocations(), loadAlerts(), loadReports(state.reportDays)]);
+  }
   if (event.target.classList?.contains('modal')) closeModal(event.target);
 });
 document.addEventListener('keydown', (event) => {
@@ -1373,7 +1381,7 @@ $('#status-filter').addEventListener('change', renderParts);
 $('#warehouse-filter').addEventListener('change', renderParts);
 $('#inventory-refresh').addEventListener('click', loadLocations);
 $('#utilization-refresh').addEventListener('click', loadLocationUtilization);
-for (const kind of ['aging', 'outstanding', 'variance', 'provision', 'replenishment', 'transferAdvice']) {
+for (const kind of Object.keys(V510_ANALYSIS)) {
   $('#' + kind + '-form').addEventListener('submit', event => { event.preventDefault(); return loadV510Analysis(kind); });
   $('#' + kind + '-form').addEventListener('input', () => clearV510Analysis(kind));
   $('#export-' + kind).addEventListener('click', () => {
@@ -1594,6 +1602,66 @@ function renderV512Analysis(kind, report) {
   }
   const rows = report.rows.map(item => '<tr' + (item.urgency === 'high' ? ' class="capacity-risk"' : '') + '><td>' + esc(item.code) + '<small>' + esc(item.name) + '</small></td><td>' + esc(item.from_location) + '<small>结余 ' + number(item.from_stock) + '</small></td><td>' + esc(item.to_location) + '<small>结余 ' + number(item.to_stock) + ' / ROP ' + number(item.to_rop) + '</small></td><td>' + number(item.qty) + '</td><td>' + esc(item.urgency === 'high' ? '高' : '普通') + '</td></tr>');
   return '<p class="muted">截至 ' + esc(report.as_of) + ' · 建议共 ' + number(report.total) + ' 条 · 当前显示 ' + number(report.rows.length) + (report.truncated ? '（已按上限截断）' : '') + ' · 盈余保留14天需求缓冲</p>' + warnings + (rows.length ? batchTable('调拨建议', ['零部件','来源库位','目标库位','建议数量','紧急度'], rows) : '<div class="empty-state">暂无可配对的跨库位盈余和缺口</div>') + '<p class="muted">' + esc(report.formula) + '</p>';
+}
+
+function planningCards(entries) {
+  return '<div class="planning-cards">' + entries.map(([label, value]) =>
+    `<div>${esc(label)}<strong>${esc(value)}</strong></div>`).join('') + '</div>';
+}
+
+function renderPlanning(kind, report) {
+  const {summary, rows} = report;
+  const warnings = summary.warnings.length
+    ? '<p class="capacity-risk">数据提示：' + esc([...new Set(summary.warnings.map(w => w.kind))].join('、')) + '</p>' : '';
+  if (kind === 'forecast') {
+    const metric = value => value == null ? '—' : esc(typeof value === 'number' ? value.toFixed(2) : value);
+    const cards = planningCards([['可预测零件', summary.ok_count], ['历史不足', summary.insufficient_count],
+      ['无出库', summary.excluded_count], [`未来 ${summary.params.horizon} 天预测合计`, summary.total_forecast_units]]);
+    const detail = rows.map(item => {
+      const ok = item.status === 'ok';
+      return `<tr>
+        <td>${esc(item.code)}<small>${esc(item.name)} · ${esc(item.unit)}</small></td>
+        <td><span class="badge ${ok ? 'ok' : 'orange'}">${ok ? '可预测' : '历史不足'}</span></td>
+        <td>${number(item.nonzero_days)} / ${number(item.history_days)}<small>最近 ${esc(item.last_outbound_date)}</small></td>
+        <td>${number(item.total_outbound)}<small>日均 ${metric(item.avg_daily)}</small></td>
+        <td>${metric(item.forecast_daily)}</td><td><b>${metric(item.forecast_total)}</b></td>
+        <td>${metric(item.mae)}</td><td>${metric(item.rmse)}</td>
+        <td>${metric(item.mape_pct)}${item.mape_pct == null ? '' : '%'}</td><td>${metric(item.bias)}</td>
+      </tr>`;
+    });
+    const excluded = report.excluded.length ? `<details><summary>无出库的零件（${number(summary.excluded_count)}）</summary>
+      <p class="muted">${esc(report.excluded.map(p => p.code).join('、'))}</p></details>` : '';
+    return `<p class="muted">历史窗口 ${esc(summary.window_start)} 至 ${esc(summary.window_end)}</p>` + cards + warnings +
+      (detail.length ? batchTable('需求预测与回测', ['零件','状态','出库日 / 历史日','出库量','每日预测','预测总量','MAE','RMSE','MAPE','偏差'], detail) +
+        '<p class="muted">MAE 为平均绝对误差，RMSE 为均方根误差。MAPE 只计算有出库的日期。偏差为正表示预测偏低。</p>'
+        : '<div class="empty-state">窗口内暂无出库需求</div>') + excluded;
+  }
+
+  const cards = planningCards([['零件总数', summary.total_products], ['窗口内到期', summary.in_window_count],
+    ['已逾期', summary.overdue_count], ['今日到期（已盘过）', summary.status_counts.due_today],
+    ['从未盘点', summary.never_counted_count]]);
+  const labels = {overdue: '已逾期', due_today: '今日到期', due_soon: '七天内到期', scheduled: '已排期', never_counted: '从未盘点'};
+  const detail = rows.map(item => {
+    const tone = item.status === 'overdue' ? 'low' : ['due_today', 'never_counted'].includes(item.status) ? 'orange' : 'ok';
+    const color = item.abc_class === 'A' ? 'purple' : item.abc_class === 'B' ? 'blue' : 'ok';
+    return `<tr>
+      <td>${esc(item.code)}<small>${esc(item.name)}</small></td>
+      <td><span class="badge ${color}">${esc(item.abc_class)}</span></td>
+      <td><span class="badge ${tone}">${esc(labels[item.status] || item.status)}</span></td>
+      <td>${number(item.stock)}<small>${number(item.amount_cents)} 分</small></td>
+      <td>${number(item.interval_days)}</td><td>${esc(item.last_count_date || '—')}</td>
+      <td>${esc(item.next_due_date)}<small>${item.in_window ? '窗口内' : '窗口外'}</small></td>
+      <td>${number(item.overdue_days)}</td><td>${number(item.priority_score)}</td>
+    </tr>`;
+  });
+  const shifts = report.schedule.map(day => `<tr><td>${esc(day.date)}</td><td>${number(day.count)}</td>
+    <td>${number(day.class_counts.A)}</td><td>${number(day.class_counts.B)}</td><td>${number(day.class_counts.C)}</td></tr>`);
+  const schedule = shifts.length ? '<details open><summary>按日排班（含逾期原到期日）</summary>' +
+    batchTable('按日排班', ['到期日','零件数','A 类','B 类','C 类'], shifts) + '</details>'
+    : '<p class="muted">计划窗口内暂无到期零件</p>';
+  return cards + warnings + (detail.length ? schedule + batchTable('循环盘点计划',
+    ['零件','类别','状态','库存 / 金额','间隔天数','最近盘点','下次到期','逾期天数','优先分'], detail)
+    : '<div class="empty-state">暂无符合条件的盘点零件</div>');
 }
 
 (async function init() {

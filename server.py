@@ -34,7 +34,7 @@ import time
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import groupby
@@ -46,7 +46,7 @@ import external_db
 from external_db import AppError, EXTERNAL_FIELDS, FIELD_LABELS
 
 
-APP_VERSION = "5.12.0"
+APP_VERSION = "5.13.0"
 BUSINESS_TZ = timezone(timedelta(hours=8))
 MAX_STOCK_QUANTITY = 1000000000
 SCHEMA_VERSION = 5
@@ -138,7 +138,22 @@ OVERDUE_FORMULA = (
 )
 ANALYTICS_BUCKETS = (("0-30", 0, 30), ("31-90", 31, 90), ("91-180", 91, 180), ("180+", 181, None))
 EXPIRY_PATHS = {"/api/expiry/alerts", "/api/export/expiry-alerts.csv"}
-MAX_FEFO_QUANTITY = 2**53 - 1
+MAX_SAFE_INTEGER = 2**53 - 1
+MAX_FEFO_QUANTITY = MAX_SAFE_INTEGER
+PLANNING_DEFAULTS = {
+    "demand-forecast": {"days": 90, "horizon": 14, "alpha": "0.30", "min_history": 7, "location_id": None},
+    "cycle-count-plan": {"as_of": None, "a_days": 7, "b_days": 14, "c_days": 30, "lookback_days": 180,
+                         "horizon_days": 30, "include_never_counted": True, "location_id": None},
+}
+PLANNING_PATHS = {path for kind in PLANNING_DEFAULTS
+                  for path in (f"/api/analytics/{kind}", f"/api/export/{kind}.csv")}
+PLANNING_COLUMNS = {
+    "demand-forecast": ("product_id", "code", "name", "unit", "history_days", "nonzero_days", "total_outbound",
+                        "avg_daily", "last_outbound_date", "level", "forecast_daily", "forecast_total", "mae",
+                        "rmse", "mape_pct", "bias", "status", "reason"),
+    "cycle-count-plan": ("product_id", "code", "name", "abc_class", "stock", "amount_cents", "interval_days",
+                         "last_count_date", "next_due_date", "overdue_days", "status", "in_window", "priority_score"),
+}
 UTILIZATION_PATHS = {"/api/analytics/location-utilization", "/api/export/location-utilization.csv"}
 STOCK_ANALYSIS_PATHS = {"/api/analytics/slow-moving", "/api/export/slow-moving.csv",
                         "/api/analytics/stock-flow", "/api/export/stock-flow.csv",
@@ -147,7 +162,7 @@ STOCK_ANALYSIS_PATHS = {"/api/analytics/slow-moving", "/api/export/slow-moving.c
                         "/api/analytics/count-variance", "/api/export/count-variance.csv",
                         "/api/analytics/inventory-provision", "/api/export/inventory-provision.csv",
                         "/api/analytics/replenishment", "/api/export/replenishment.csv",
-                        "/api/analytics/transfer-suggestions", "/api/export/transfer-suggestions.csv"}
+                        "/api/analytics/transfer-suggestions", "/api/export/transfer-suggestions.csv"} | PLANNING_PATHS
 EXPIRY_BUCKETS = ("expired", "d0_30", "d31_60", "d61_90", "ok")
 EXPIRY_FORMULA = (
     "剩余天数 = 效期 − 基准日。只统计当前可用状态且效期有效的库存明细。"
@@ -219,7 +234,7 @@ def configure_queries(connection: sqlite3.Connection) -> None:
 
 def json_safe_numbers(value: Any) -> Any:
     """旧库超大整数以十进制字符串传输，避免浏览器再次舍入。"""
-    if type(value) is int and abs(value) > 2**53 - 1:
+    if type(value) is int and abs(value) > MAX_SAFE_INTEGER:
         return str(value)
     if isinstance(value, dict):
         return {key: json_safe_numbers(item) for key, item in value.items()}
@@ -2374,9 +2389,12 @@ class WarehouseStore:
             return self._stock_distribution_conn(connection, part_id, location_ids=location_ids)
 
     @staticmethod
-    def _physical_totals_conn(connection: sqlite3.Connection) -> dict[int, int]:
+    def _physical_totals_conn(connection: sqlite3.Connection, location_id=None) -> dict[int, int]:
         totals = Counter()
-        for row in connection.execute("SELECT part_id,quantity FROM stock_items WHERE quantity>0"):
+        sql = "SELECT part_id,quantity FROM stock_items WHERE quantity>0"
+        if location_id is not None:
+            sql += " AND location_id=?"
+        for row in connection.execute(sql, () if location_id is None else (location_id,)):
             totals[row[0]] += int(row[1])
         return dict(totals)
 
@@ -2387,11 +2405,15 @@ class WarehouseStore:
             raise ConflictError("历史零件库存合计超出 int64，当前仅可只读核对，需先修复原始明细")
 
     @classmethod
-    def _exact_parts_conn(cls, connection: sqlite3.Connection, rows) -> list[dict[str, Any]]:
+    def _exact_parts_conn(cls, connection: sqlite3.Connection, rows, today=None, location_id=None) -> list[dict[str, Any]]:
         parts = [dict(row) for row in rows]
-        available = {r[0]: int(r[1]) for r in connection.execute(
-            "SELECT part_id,SUM(quantity) FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?) GROUP BY part_id", (cls._today(),))}
-        physical = cls._physical_totals_conn(connection)
+        sql = "SELECT part_id,SUM(quantity) FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?)"
+        args = [today or cls._today()]
+        if location_id is not None:
+            sql += " AND location_id=?"
+            args.append(location_id)
+        available = {r[0]: int(r[1]) for r in connection.execute(sql + " GROUP BY part_id", args)}
+        physical = cls._physical_totals_conn(connection, location_id)
         for part in parts:
             part["stock"] = available.get(part["id"], 0)
             part["inventory_read_only"] = physical.get(part["id"], 0) >= 2**63
@@ -3847,8 +3869,8 @@ class WarehouseStore:
         return business_date(value)
 
     @staticmethod
-    def _analysis_limit(value: Any, field: str, maximum: int) -> int:
-        value = as_int(value, field, 1)
+    def _analysis_limit(value: Any, field: str, maximum: int, minimum: int = 1) -> int:
+        value = as_int(value, field, minimum)
         if value > maximum:
             raise AppError(f"{field}不能超过 {maximum}")
         return value
@@ -5776,16 +5798,17 @@ class WarehouseStore:
         return {'outbound_qty': total, 'avg_daily': float(average), 'sigma': math.sqrt(variance),
                 'safety_stock': safety, 'rop': cls._ceil_fraction(average * lead) + safety}
 
-    def _demand_snapshot_conn(self, connection, days):
-        today = date.fromisoformat(self._today())
-        start = today - timedelta(days=days - 1)
-        parts = {p['id']: p for p in self._exact_parts_conn(connection, connection.execute('SELECT * FROM parts WHERE active=1 ORDER BY id'))}
+    @staticmethod
+    def _outbound_days_conn(connection, parts, start, today, *, clamp_future):
         global_days, local_days, warnings = defaultdict(Counter), defaultdict(Counter), []
+        # 正常盘点差异和冲销有独立 kind。兼容旧单据中仍关联普通出库的失效明细。
         # 一次读取汇总及库位切片；全局需求仅按流水ID计一次，避免多切片重复。
         rows = connection.execute("""SELECT m.id,m.part_id,m.quantity,m.created_at,m.location_id,
             i.id AS item_id,i.location_id AS item_location,i.quantity AS item_quantity FROM movements m
             LEFT JOIN movement_items i ON i.movement_id=m.id AND i.direction='out'
             WHERE m.kind='outbound' AND (date(m.created_at,'+8 hours')>=? OR date(m.created_at,'+8 hours') IS NULL)
+            AND m.id NOT IN (SELECT l.movement_id FROM count_lines l JOIN count_sheets s ON s.id=l.sheet_id
+                             WHERE l.movement_id IS NOT NULL AND (s.status<>'posted' OR s.reversed_at<>''))
             ORDER BY m.id,i.id""", (start.isoformat(),))
         for movement_id, group in groupby(rows, key=lambda r: r['id']):
             slices = list(group)
@@ -5798,6 +5821,8 @@ class WarehouseStore:
                 continue
             if day > today:
                 warnings.append({'kind': 'future_date', 'movement_id': movement_id})
+                if not clamp_future:
+                    continue
                 day = today
             if day < start:
                 continue
@@ -5815,6 +5840,14 @@ class WarehouseStore:
                         warnings.append({'kind': 'missing_location', 'movement_id': movement_id})
                     else:
                         local_days[(first['part_id'], item['item_location'])][day] += int(item['item_quantity'])
+        return global_days, local_days, warnings
+
+    def _demand_snapshot_conn(self, connection, days):
+        today = date.fromisoformat(self._today())
+        start = today - timedelta(days=days - 1)
+        parts = {p['id']: p for p in self._exact_parts_conn(connection, connection.execute(
+            'SELECT * FROM parts WHERE active=1 ORDER BY id'), today.isoformat())}
+        global_days, local_days, warnings = self._outbound_days_conn(connection, parts, start, today, clamp_future=True)
         stocks = Counter()
         for row in connection.execute("SELECT part_id,location_id,quantity FROM stock_items WHERE status='available' AND (expiry_date='' OR expiry_date>=?)", (today.isoformat(),)):
             stocks[(row['part_id'], row['location_id'])] += int(row['quantity'])
@@ -5908,6 +5941,206 @@ class WarehouseStore:
         columns = ('part_id','code','name','unit','supplier','stock_exception','outbound_qty','avg_daily','sigma','safety_stock','rop','stock','unit_cost','annual_demand','eoq','eoq_reason','coverage_qty','suggested_qty','suggestion_basis','status') if kind == 'replenishment' else (
             'part_id','product','code','name','unit','from_location_id','from_location','to_location_id','to_location','from_stock','to_stock','from_rop','to_rop','coverage_buffer','qty','urgency','stock_exception')
         return self._analysis_csv(report['rows'], [(key, key) for key in columns])
+
+    @staticmethod
+    def _planning_params(kind, options):
+        defaults = PLANNING_DEFAULTS[kind]
+        if options.keys() - defaults.keys():
+            raise AppError("分析参数不合法，存在未知参数")
+        return {**defaults, **options}
+
+    @contextmanager
+    def _planning_snapshot(self, params):
+        with self.connect() as connection:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            if params["location_id"] is not None:
+                loc = as_int(params["location_id"], "location_id", 1)
+                self._resolve_location_conn(connection, loc, "location_id", by="id")
+                params["location_id"] = loc
+            yield connection
+
+    @staticmethod
+    def _forecast_number(value):
+        if value is None:
+            return None
+        rounded = value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        # 大数保留两位十进制文本，避免传输时二次舍入。
+        if abs(rounded) > MAX_SAFE_INTEGER or Decimal(str(float(rounded))) != rounded:
+            return str(rounded)
+        return float(rounded) if rounded else 0.0
+
+    @staticmethod
+    def _ses_backtest(series, alpha, horizon):
+        level = Decimal(series[0])
+        absolute = squared = signed = relative = Decimal(0)
+        positive = 0
+        for actual in series[1:]:
+            error = actual - level
+            absolute += abs(error)
+            squared += error * error
+            signed += error
+            if actual:
+                relative += abs(error) / actual
+                positive += 1
+            level += alpha * error
+        steps = len(series) - 1
+        return {"level": level, "forecast_daily": level, "forecast_total": level * horizon,
+                "mae": absolute / steps, "rmse": (squared / steps).sqrt(),
+                "mape_pct": relative * 100 / positive if positive else None, "bias": signed / steps}
+
+    def demand_forecast(self, **options):
+        params = self._planning_params("demand-forecast", options)
+        days = params["days"] = self._analysis_limit(params["days"], "days", 365, 14)
+        horizon = params["horizon"] = self._analysis_limit(params["horizon"], "horizon", 90)
+        minimum = params["min_history"] = self._analysis_limit(params["min_history"], "min_history", 60, 2)
+        if not re.fullmatch(r"0?\.[0-9]{1,2}", str(params["alpha"])):
+            raise AppError("alpha 必须是 0.05 到 0.95 之间的数，最多两位小数")
+        alpha = self._suggestion_decimal(params["alpha"], "alpha", Decimal("0.95"), True)
+        if alpha < Decimal("0.05"):
+            raise AppError("alpha 不能小于 0.05")
+        params["alpha"] = float(alpha)
+        with self._planning_snapshot(params) as connection:
+            today = date.fromisoformat(self._today())
+            start = today - timedelta(days=days - 1)
+            parts = {p["id"]: p for p in connection.execute(
+                "SELECT id,code,name,unit FROM parts WHERE active=1 ORDER BY code,id")}
+            daily, local, warnings = self._outbound_days_conn(connection, parts, start, today, clamp_future=False)
+
+        calendar = [start + timedelta(days=i) for i in range(days)]
+        rows, excluded = [], []
+        count = 0
+        location = params["location_id"]
+        with localcontext() as ctx:
+            # 每步最多增加两位小数。保留未舍入的水平值，预测总量只在最后取整。
+            ctx.prec = 40 + 2 * days
+            total_forecast = Decimal(0)
+            for pid, part in parts.items():
+                buckets = daily.get(pid) if location is None else local.get((pid, location))
+                total = sum(buckets.values()) if buckets else 0
+                if not total:
+                    excluded.append({"product_id": pid, "code": part["code"], "reason": "NO_OUTBOUND"})
+                    continue
+                row = {"product_id": pid, "code": part["code"], "name": part["name"], "unit": part["unit"],
+                       "history_days": days, "nonzero_days": len(buckets), "total_outbound": total,
+                       "avg_daily": self._forecast_number(Decimal(total) / days),
+                       "last_outbound_date": max(buckets).isoformat()}
+                if len(buckets) < minimum or days < 2:
+                    row.update(level=None, forecast_daily=None, forecast_total=None, mae=None, rmse=None,
+                               mape_pct=None, bias=None, status="insufficient_history", reason="INSUFFICIENT_HISTORY")
+                else:
+                    metrics = self._ses_backtest([buckets[d] for d in calendar], alpha, horizon)
+                    row.update({key: self._forecast_number(value) for key, value in metrics.items()})
+                    row.update(status="ok", reason=None)
+                    total_forecast += Decimal(str(row["forecast_total"]))
+                    count += 1
+                rows.append(row)
+            rows.sort(key=lambda r: (r["forecast_total"] is None, -Decimal(str(r["forecast_total"] or 0)),
+                                     r["code"], r["product_id"]))
+            summary = {"as_of": today.isoformat(), "window_start": start.isoformat(), "window_end": today.isoformat(),
+                       "params": params, "product_count": len(rows), "ok_count": count,
+                       "insufficient_count": len(rows) - count, "excluded_count": len(excluded),
+                       "total_forecast_units": self._forecast_number(total_forecast), "warnings": warnings}
+        return {"summary": summary, "rows": rows, "excluded": excluded}
+
+    @staticmethod
+    def _last_counts_conn(connection, params, as_of):
+        first = date.fromordinal(max(1, as_of.toordinal() - params["lookback_days"] + 1))
+        sql = """SELECT l.part_id, MAX(business_day(s.posted_at)) AS last_day
+                 FROM count_sheets s JOIN count_lines l ON l.sheet_id=s.id
+                 WHERE s.status='posted' AND COALESCE(s.reversed_at,'')='' AND s.posted_at<>''
+                 AND business_day(s.posted_at) BETWEEN ? AND ?"""
+        args = [first.isoformat(), as_of.isoformat()]
+        if params["location_id"] is not None:
+            sql += " AND l.location_id=?"
+            args.append(params["location_id"])
+        return {row[0]: date.fromisoformat(row[1])
+                for row in connection.execute(sql + " GROUP BY l.part_id", args)}
+
+    @staticmethod
+    def _cycle_row(item, last, as_of, params):
+        category = item["category"]
+        interval = params[category.lower() + "_days"]
+        try:
+            due = last + timedelta(days=interval) if last else as_of
+        except OverflowError as exc:
+            raise AppError("as_of 和盘点间隔推算的到期日超出日历范围") from exc
+        remaining = (due - as_of).days
+        overdue = max(0, -remaining)
+        if not last:
+            status = "never_counted"
+        elif overdue:
+            status = "overdue"
+        elif remaining == 0:
+            status = "due_today"
+        elif remaining <= 7:
+            status = "due_soon"
+        else:
+            status = "scheduled"
+        weight = {"A": 3, "B": 2, "C": 1}[category]
+        return {"product_id": item["id"], "code": item["code"], "name": item["name"], "abc_class": category,
+                "stock": item["quantity"], "amount_cents": item["amount_cents"], "interval_days": interval,
+                "last_count_date": last.isoformat() if last else None, "next_due_date": due.isoformat(),
+                "overdue_days": overdue, "status": status, "in_window": remaining < params["horizon_days"],
+                "priority_score": weight * (1 + min(overdue, 365))}
+
+    def cycle_count_plan(self, **options):
+        params = self._planning_params("cycle-count-plan", options)
+        for field, minimum, maximum in (("a_days", 1, 90), ("b_days", 1, 180), ("c_days", 1, 365),
+                                        ("lookback_days", 30, 730), ("horizon_days", 7, 180)):
+            params[field] = self._analysis_limit(params[field], field, maximum, minimum)
+        if not params["a_days"] <= params["b_days"] <= params["c_days"]:
+            raise AppError("盘点间隔必须满足 a_days ≤ b_days ≤ c_days")
+        include = str(params["include_never_counted"]).lower()
+        if include not in ("true", "false", "0", "1"):
+            raise AppError("include_never_counted 必须是 true、false、0 或 1")
+        params["include_never_counted"] = include in ("true", "1")
+        with self._planning_snapshot(params) as connection:
+            params["as_of"] = self._report_date(params["as_of"])
+            as_of = date.fromisoformat(params["as_of"])
+            last_counts = self._last_counts_conn(connection, params, as_of)
+            parts = self._exact_parts_conn(connection, connection.execute(
+                "SELECT id,code,name,avg_cost,unit_price FROM parts WHERE active=1 ORDER BY id"),
+                params["as_of"], params["location_id"])
+        if params["location_id"] is not None:
+            parts = [p for p in parts if p["physical_quantity"] or p["id"] in last_counts]
+        # 先按完整库存范围分级，隐藏未盘点行不会改变其他零件的盘点周期。
+        abc = self._abc_analysis(parts)
+        classes = {k: {"count": 0, "amount_cents": 0} for k in "ABC"}
+        statuses = dict.fromkeys(("overdue", "due_today", "due_soon", "scheduled", "never_counted"), 0)
+        overdue = dict.fromkeys("ABC", 0)
+        schedule = {}
+        rows, warnings = [], []
+        for item in abc["items"]:
+            last = last_counts.get(item["id"])
+            if not last and not params["include_never_counted"]:
+                continue
+            if item["stock_exception"]:
+                warnings.append({"kind": item["stock_exception"], "part_id": item["id"]})
+            row = self._cycle_row(item, last, as_of, params)
+            rows.append(row)
+            category = row["abc_class"]
+            classes[category]["count"] += 1
+            classes[category]["amount_cents"] += row["amount_cents"]
+            statuses[row["status"]] += 1
+            if row["overdue_days"]:
+                overdue[category] += 1
+            if row["in_window"]:
+                due = row["next_due_date"]
+                shift = schedule.setdefault(due, {"date": due, "count": 0, "class_counts": dict.fromkeys("ABC", 0)})
+                shift["count"] += 1
+                shift["class_counts"][category] += 1
+        rows.sort(key=lambda r: (-r["priority_score"], -r["overdue_days"], r["code"], r["product_id"]))
+        summary = {"as_of": params["as_of"], "params": params, "total_products": len(rows),
+                   "class_counts": classes, "status_counts": statuses,
+                   "in_window_count": sum(day["count"] for day in schedule.values()),
+                   "overdue_count": statuses["overdue"], "never_counted_count": statuses["never_counted"],
+                   "by_class_overdue": overdue, "warnings": warnings}
+        return {"summary": summary, "rows": rows, "schedule": [schedule[key] for key in sorted(schedule)]}
+
+    def export_planning_csv(self, kind, **parameters):
+        report = {"demand-forecast": self.demand_forecast, "cycle-count-plan": self.cycle_count_plan}[kind]
+        return self._analysis_csv(report(**parameters)["rows"], [(key, key) for key in PLANNING_COLUMNS[kind]])
 
     def count_variance_report(self, from_date="", to_date="", location_id="", part_id=""):
         start, end = self._as_date(from_date, 'from'), self._as_date(to_date, 'to')
@@ -6141,6 +6374,12 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                 "/api/analytics/stock-flow": (self.store.stock_flow, {"months": 6}),
                 "/api/export/stock-flow.csv": (self.store.export_stock_flow_csv, {"months": 6}),
             }
+            if path in PLANNING_PATHS:
+                kind = path.rsplit("/", 1)[1].removesuffix(".csv")
+                report = self.store.demand_forecast if kind == "demand-forecast" else self.store.cycle_count_plan
+                if path.endswith(".csv"):
+                    report = lambda **p: self.store.export_planning_csv(kind, **p)
+                analysis_routes[path] = (report, PLANNING_DEFAULTS[kind])
             if path in analysis_routes:
                 report, defaults = analysis_routes[path]
                 csv_kind = path.rsplit('/', 1)[-1] if path in {'/api/analytics/replenishment', '/api/analytics/transfer-suggestions'} else None
@@ -6150,8 +6389,10 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                     if len(formats) != 1 or formats[0] not in {'json', 'csv'}:
                         raise AppError('format 必须是 json 或 csv')
                     csv_requested = formats[0] == 'csv'
-                if set(query) - set(defaults) or any(len(values) != 1 for values in query.values()):
-                    raise AppError("分析参数不合法或重复")
+                if set(query) - set(defaults):
+                    raise AppError("分析参数不合法，存在未知参数")
+                if any(len(values) != 1 for values in query.values()):
+                    raise AppError("分析参数重复")
                 values = {key: query.get(key, [default])[0] for key, default in defaults.items()}
                 if "from" in values:
                     values["from_date"] = values.pop("from")
@@ -6159,7 +6400,8 @@ class WarehouseHandler(BaseHTTPRequestHandler):
                 result = self.store.export_suggestions_csv(csv_kind, **values) if csv_requested else report(**values)
                 if path.endswith(".csv") or csv_requested:
                     filename = csv_kind + '.csv' if csv_requested else path.rsplit("/", 1)[1]
-                    self.send_bytes(result.encode("utf-8-sig"), "text/csv; charset=utf-8", extra_headers={
+                    encoding = "utf-8" if path in PLANNING_PATHS else "utf-8-sig"
+                    self.send_bytes(result.encode(encoding), "text/csv; charset=utf-8", extra_headers={
                         "Content-Disposition": f'attachment; filename="{filename}"'})
                 else:
                     self.send_json(result)
